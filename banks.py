@@ -9,6 +9,7 @@ owner gets the official receipt link to open from the dashboard.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import html as htmlmod
 import io
 import logging
@@ -30,6 +31,8 @@ log = logging.getLogger(__name__)
 
 NUM = r"(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)"
 FT_RE = re.compile(r"^(FT[A-Z0-9]{10})(\d{5,8})?$")
+# A code as OCR may print it (pieces split by a space or dash); extract_ref() validates and joins it.
+LOOSE_REF = r"[A-Z0-9|](?:[ \-]?[A-Z0-9|]){5,24}"
 
 HOSTS = {
     "apps.cbe.com.et": "CBE",
@@ -89,18 +92,18 @@ TEXT_PATTERNS = [
     ("CBE", re.compile(  # CBE app receipt: "ETB 100.00 has been debited from A ETB-0302 for B ETB-6076 on ..."
         r"ETB\s?(?P<amount>" + NUM + r") has been debited from (?P<payer>.+?)\s+(?:ETB-?\d+|[\d*]{4,})\s+"
         r"for (?P<receiver>.+?)\s+(?P<racct>ETB-?\d{3,}|[\d*]{4,})\s+on (?P<time>.+?)\s+"
-        r"with transaction ID:?\s*(?P<ref>FT[A-Z0-9]{10})", re.I)),
+        r"with transaction ID:?\s*(?P<ref>" + LOOSE_REF + r")", re.I)),
     ("CBE", re.compile(  # CBE SMS to the receiver: "Account 1****6076 has been Credited with ETB 100.00 from ..."
         r"Account (?P<racct>[\d*]{4,}) has been Credited with ETB\s?(?P<amount>" + NUM + r")\s+from (?P<payer>.+?),?\s+"
-        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4}(?: at)? \d{1,2}:\d{2}(?::\d{2})?).*?Ref No\.?:?\s*(?P<ref>FT[A-Z0-9]{10})",
+        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4}(?: at)? \d{1,2}:\d{2}(?::\d{2})?).*?Ref No\.?:?\s*(?P<ref>" + LOOSE_REF + r")",
         re.I)),
     ("telebirr", re.compile(  # telebirr SMS to the sender
         r"You have transferred ETB\s?(?P<amount>" + NUM + r")\s+to (?P<receiver>.+?)\s?\((?P<racct>[\d*]+)\)\s+"
-        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}(?::\d{2})?).*?transaction number is (?P<ref>[A-Z0-9]{8,12})",
+        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}(?::\d{2})?).*?transaction number is (?P<ref>" + LOOSE_REF + r")",
         re.I)),
     ("telebirr", re.compile(  # telebirr SMS to the receiver
         r"You have received ETB\s?(?P<amount>" + NUM + r")\s+.*?from (?P<payer>.+?)\s?\([\d*]+\)\s+"
-        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}(?::\d{2})?).*?transaction number is (?P<ref>[A-Z0-9]{8,12})",
+        r"on (?P<time>\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}(?::\d{2})?).*?transaction number is (?P<ref>" + LOOSE_REF + r")",
         re.I)),
     ("Abyssinia", re.compile(  # Bank of Abyssinia SMS / receipt
         r"(?:transferred|credited|received)\s+(?:with\s+)?ETB\s?(?P<amount>" + NUM + r").*?"
@@ -221,6 +224,167 @@ def guess_bank_from_ref(ref: str | None) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ transaction reference rules
+# Shape of each bank's transaction reference. In the OCR templates L = letter, D = digit,
+# X = letter or digit, anything else = that exact character. OCR mix-ups (O/0, I/1, S/5, B/8, Z/2, G/6)
+# are corrected ONLY in L and D positions; X positions are kept exactly as read (a real code can
+# contain both 'I' and '1', so guessing there would corrupt valid codes).
+REF_RULES = {
+    # CBE / Abyssinia (Temenos T24): "FT" + YYDDD (Julian date) + 5 letters/digits, e.g. FT263113HT19
+    "CBE": re.compile(r"FT\d{5}[A-Z0-9]{5}"),
+    "Abyssinia": re.compile(r"FT\d{5}[A-Z0-9]{5}|[A-Z0-9]{10,16}"),
+    # telebirr: 10 characters, starting with letters, e.g. DK81V78TW9
+    # (year letter, month letter A-L, day 1-9/A-V — 'DK8' = 2026, November, 8th — then 7 more)
+    "telebirr": re.compile(r"[A-Z]{2}[A-Z0-9]{8}"),
+    "Dashen": re.compile(r"\d{3}[A-Z0-9]{13}|[A-Z0-9]{10,18}"),
+    "Awash": re.compile(r"[A-Z0-9]{8,18}"),
+    "M-Pesa": re.compile(r"[A-Z0-9]{10,16}"),
+}
+REF_TEMPLATES = {
+    "CBE": "FTDDDDDXXXXX",
+    "Abyssinia": "FTDDDDDXXXXX",
+    "telebirr": "LLXXXXXXXX",
+    "Dashen": "DDDXXXXXXXXXXXXX",
+}
+# telebirr with the month/day letters checked — used to spot a telebirr code without a label
+TELEBIRR_STRICT_RE = re.compile(r"[A-Z][A-L][1-9A-V][A-Z0-9]{7}")
+_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "U": "0", "I": "1", "L": "1", "|": "1", "!": "1", "S": "5",
+             "B": "8", "Z": "2", "G": "6", "T": "7", "A": "4"}
+_TO_LETTER = {"0": "O", "1": "I", "5": "S", "8": "B", "2": "Z", "6": "G", "4": "A", "7": "T"}
+_CONFUSABLE = [set("0ODQU"), set("1IL"), set("5S"), set("8B"), set("2Z"), set("6G"), set("4A"), set("7T")]
+
+
+def _confusable(a: str, b: str) -> bool:
+    return a == b or any(a in g and b in g for g in _CONFUSABLE)
+
+
+def same_ref(a: str | None, b: str | None) -> bool:
+    """True when two codes are equal apart from OCR look-alike characters (0/O, 1/I, 8/B, ...)."""
+    a, b = (a or "").upper(), (b or "").upper()
+    return bool(a) and len(a) == len(b) and all(_confusable(x, y) for x, y in zip(a, b))
+
+
+def _apply_template(s: str, template: str) -> str | None:
+    if len(s) != len(template):
+        return None
+    out = []
+    for ch, t in zip(s, template):
+        if t == "D":
+            ch = ch if ch.isdigit() else _TO_DIGIT.get(ch, ch)
+        elif t == "L":
+            ch = ch if ch.isalpha() else _TO_LETTER.get(ch, ch)
+        elif t != "X" and ch != t:
+            ch = t if _confusable(ch, t) else ch
+        out.append(ch)
+    return "".join(out)
+
+
+def _telebirr_date_fix(s: str, when: datetime | None) -> str:
+    """telebirr codes carry the month (2nd char, A-L) and day (3rd char, 1-9 then A-V): use the receipt
+    time to settle a look-alike (e.g. 'DKB…' on the 8th -> 'DK8…')."""
+    if not when or len(s) < 3:
+        return s
+    month = chr(ord("A") + when.month - 1)
+    day = str(when.day) if when.day <= 9 else chr(ord("A") + when.day - 10)
+    chars = list(s)
+    if chars[1] != month and _confusable(chars[1], month):
+        chars[1] = month
+    if chars[2] != day and _confusable(chars[2], day):
+        chars[2] = day
+    return "".join(chars)
+
+
+def normalize_ref(ref: str | None, bank: str | None = None, when: datetime | None = None) -> str | None:
+    """Clean an OCR'd/typed code: drop spaces & punctuation, upper-case, and fix OCR look-alikes where the
+    bank's format says a position must be a digit or a letter. Returns the cleaned code (maybe still invalid)."""
+    if not ref:
+        return None
+    s = re.sub(r"[^A-Za-z0-9|!]", "", str(ref))
+    s = s.replace("l", "I").replace("o", "O").upper()   # lower-case l/o inside an all-caps code
+    if not s:
+        return None
+    if len(s) == 12 and s[0] == "F" and s[1] in "1I7|" and bank in (None, "CBE", "Abyssinia"):
+        s = "FT" + s[2:] if REF_RULES["CBE"].fullmatch(_apply_template("FT" + s[2:], "FTDDDDDXXXXX")) else s
+    candidates = [bank] if bank in REF_TEMPLATES else []
+    if bank is None and s[:2] == "FT":
+        candidates = ["CBE"]          # only a distinctive prefix is enough to coerce without a known bank
+    for b in candidates:
+        fixed = _apply_template(s, REF_TEMPLATES[b])
+        if fixed and REF_RULES[b].fullmatch(fixed):
+            s = fixed
+            break
+    if bank == "telebirr" and len(s) == 10:
+        s = _telebirr_date_fix(s, when)
+    return s.replace("|", "1").replace("!", "1")
+
+
+PHONE_RE = re.compile(r"(?:251|0)?[79]\d{8}")
+CBE_ACCOUNT_RE = re.compile(r"1000\d{9}")
+CURRENCY_PREFIX_RE = re.compile(r"(?:ETB|BIRR|BR|USD)\d", re.I)
+
+
+def ref_problem(ref: str | None) -> str | None:
+    """Why a code-looking string is NOT a transaction code (phone, account, date, amount...), else None."""
+    s = (ref or "").upper()
+    digits_only = s.isdigit()
+    if digits_only and PHONE_RE.fullmatch(s):
+        return "phone number"
+    if digits_only and CBE_ACCOUNT_RE.fullmatch(s):
+        return "account number"
+    if CURRENCY_PREFIX_RE.match(s):
+        return "amount/account"
+    if digits_only and len(s) == 8:
+        for fmt in ("%Y%m%d", "%d%m%Y"):
+            try:
+                if 2000 <= datetime.strptime(s, fmt).year <= 2100:
+                    return "date"
+            except ValueError:
+                pass
+    if digits_only and len(s) == 14 and s.startswith("20"):
+        try:
+            datetime.strptime(s, "%Y%m%d%H%M%S")
+            return "date/time"
+        except ValueError:
+            pass
+    return None
+
+
+def valid_ref(ref: str | None, bank: str | None = None) -> bool:
+    """Is this (already normalised, upper-case) string a plausible transaction code for `bank`?
+    bank=None accepts any known bank format or a generic code (letters+digits, 6-25 chars, or 8-20 digits)."""
+    s = ref or ""
+    if not re.fullmatch(r"[A-Z0-9]{6,25}", s) or ref_problem(s):
+        return False
+    has_digit, has_letter = any(c.isdigit() for c in s), any(c.isalpha() for c in s)
+    if bank == "CBE":
+        return bool(REF_RULES["CBE"].fullmatch(s))
+    if bank == "telebirr":
+        # labelled telebirr code: letters-only is possible but then the month/day letters must fit
+        return bool(REF_RULES["telebirr"].fullmatch(s)) and (has_digit or bool(TELEBIRR_STRICT_RE.fullmatch(s)))
+    if bank in REF_RULES and REF_RULES[bank].fullmatch(s):
+        return has_digit
+    if s.startswith("FT") and s[2:4].isdigit():
+        return bool(REF_RULES["CBE"].fullmatch(s))   # looks like a T24 'FT' code: must be one exactly
+    if not has_digit:
+        return False
+    return has_letter or 8 <= len(s) <= 20
+
+
+def extract_ref(raw: str | None, bank: str | None = None, when: datetime | None = None) -> str | None:
+    """The valid code at the start of `raw` (text read after a 'transaction ID' label), joining pieces that
+    OCR split with spaces/dashes ('FT2631 13HT19'). None if no valid code is there."""
+    tokens = [t for t in re.split(r"[\s\-.:,;/]+", raw or "") if t]
+    acc = ""
+    for tok in tokens[:4]:
+        acc += tok
+        if len(re.sub(r"[^A-Za-z0-9]", "", acc)) > 25:
+            break
+        cand = normalize_ref(acc, bank, when)
+        if cand and valid_ref(cand, bank):
+            return cand
+    return None
+
+
 def from_url(url: str) -> Receipt | None:
     """Receipt info from an official bank receipt link (usually what the receipt's QR code contains)."""
     u = urlparse(url.strip())
@@ -244,19 +408,26 @@ def from_url(url: str) -> Receipt | None:
     return r
 
 
-TB_REF_RE = re.compile(r"(?:Trans)?action\s*(?:Number|No\.?|ID)\s*[:#]?\s*(?P<ref>[A-Z]{2,3}[A-Z0-9]{7,8})\b", re.I)
+TB_REF_RE = re.compile(r"(?:Trans)?action\s*(?:Number|No\.?|ID)\s*[:#]?\s*(?P<ref>" + LOOSE_REF + r")", re.I)
 TB_AMOUNT_RE = re.compile(r"-?\s?(?P<amount>" + NUM + r")\s*\(?\s*ETB\s*\)?", re.I)
-TB_TO_RE = re.compile(r"\bTo\s*:\s*(?P<receiver>[A-Za-z][A-Za-z .'-]{1,60}?)\s*(?:\((?P<racct>[\d*]{4,})\))?\s*$", re.I | re.M)
+TB_TO_RE = re.compile(r"(?:action\s+To\b\s*:?|\bTo\s*:)\s*(?P<receiver>[A-Za-z][A-Za-z .'-]{1,60}?)\s*"
+                      r"(?:\((?P<racct>[\d*]{4,})\))?\s*$", re.I | re.M)
 TB_TIME_RE = re.compile(r"(?:Transaction\s*)?Time\s*:?\s*(?P<time>\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", re.I)
+GENERIC_PATTERN_BANKS = {"Abyssinia", "Dashen", "Awash", "M-Pesa"}   # wording shared by several banks
 
 
 def parse_telebirr_screen(text: str) -> Receipt | None:
     """telebirr app 'Transfer Money' success screen: '-71.00 (ETB)', 'To: NAME', 'Transaction Number XX…'."""
     text = re.sub(r"(\d)\s*[.,]\s*(\d{2})\b", r"\1.\2", text or "")  # OCR: '71 . 00' -> '71.00'
-    ref = TB_REF_RE.search(text)
-    if not ref:
+    label = TB_REF_RE.search(text)
+    if not label:
         return None
-    r = Receipt(bank="telebirr", ref=ref.group("ref").upper())
+    t = TB_TIME_RE.search(text)
+    when = parse_time(t.group("time").replace("/", "-")) if t else None
+    ref = extract_ref(label.group("ref"), "telebirr", when)
+    if not ref and not re.search(r"\(\s*ETB\s*\)", text, re.I):
+        return None     # e.g. a CBE 'transaction ID: FT…' line, not a telebirr screen
+    r = Receipt(bank="telebirr", ref=ref, time=when)
     # the amount is the big '-71.00 (ETB)' line, before any fee/charge lines
     for m in TB_AMOUNT_RE.finditer(text):
         before = text[max(0, m.start() - 30):m.start()]
@@ -267,33 +438,41 @@ def parse_telebirr_screen(text: str) -> Receipt | None:
     if to:
         r.receiver = to.group("receiver").strip(" .") or None
         r.receiver_account = to.group("racct")
-    t = TB_TIME_RE.search(text)
-    if t:
-        r.time = parse_time(t.group("time").replace("/", "-"))
     return r
 
 
 def parse_text(text: str) -> Receipt:
-    """Bank/wallet receipt text (OCR of a screenshot or a forwarded SMS) -> Receipt."""
+    """Bank/wallet receipt text (OCR of a screenshot or a forwarded SMS) -> Receipt.
+    The reference is cleaned (normalize_ref) and only kept when valid_ref() accepts it."""
     flat = re.sub(r"\s+", " ", text or "").strip()
-    r = Receipt(bank=detect_bank(flat))
+    keyword_bank = detect_bank(flat)
+    r = Receipt(bank=keyword_bank)
     screen = parse_telebirr_screen(text or "")
-    if screen and screen.amount is not None:
+    if screen and screen.amount is not None and screen.ref:
         return screen
+    fallback = None     # a wording match whose code couldn't be read
     for bank, rx in TEXT_PATTERNS:
         m = rx.search(flat)
         if not m:
             continue
         g = m.groupdict()
-        r.bank = bank
-        r.ref = g["ref"].upper()
-        r.amount = _to_amount(g.get("amount"))
-        r.payer = (g.get("payer") or "").strip() or None
-        r.receiver = (g.get("receiver") or "").strip() or None
-        r.receiver_account = g.get("racct")
-        r.time = parse_time(g.get("time"))
-        break
-    return r
+        found = Receipt(bank=bank)
+        if bank in GENERIC_PATTERN_BANKS and keyword_bank:
+            found.bank = keyword_bank
+        found.time = parse_time(g.get("time"))
+        found.ref = extract_ref(g["ref"], found.bank if found.bank in REF_RULES else None, found.time)
+        if not found.ref and bank in GENERIC_PATTERN_BANKS:
+            found.ref = extract_ref(g["ref"])       # shared wording: any plausible code will do
+        found.amount = _to_amount(g.get("amount"))
+        found.payer = (g.get("payer") or "").strip() or None
+        found.receiver = (g.get("receiver") or "").strip() or None
+        found.receiver_account = g.get("racct")
+        if found.ref:
+            return found
+        fallback = fallback or found
+    if screen and (screen.ref or screen.amount is not None):
+        return screen.merge(fallback)
+    return fallback or r
 
 
 # ------------------------------------------------------------------ is it really the owner's money?
@@ -327,7 +506,13 @@ def name_matches(name: str | None, names: list[str] | None = None) -> bool | Non
         # Only a first name on the receipt (common on telebirr). A match can't prove the money is
         # ours (leave it to the bank check); a name that is none of the owner's names is a mismatch.
         mine_words = {w for n in name_list for w in re.findall(r"[a-z]+", n.lower())}
-        return None if words & mine_words else False
+        if words & mine_words:
+            return None
+        # A name the photo reader garbled slightly ("TILAHUM" for "Tilahun") isn't proof of fraud.
+        (word,) = words
+        if any(difflib.SequenceMatcher(None, word, w).ratio() >= 0.8 for w in mine_words):
+            return None
+        return False
     for mine in name_list:
         my_words = set(re.findall(r"[a-z]+", mine.lower()))
         if my_words and len(words & my_words) >= min(2, len(my_words)):
@@ -583,7 +768,7 @@ def _compare(bank: str, found: Receipt, claimed: float | None, expected_ref: str
     problems = []
     if found.status and found.status.lower() not in ("completed", "success", "successful"):
         problems.append(f"status is '{found.status}'")
-    if expected_ref and found.ref and expected_ref != found.ref:
+    if expected_ref and found.ref and not same_ref(expected_ref, found.ref):
         problems.append(f"bank code {found.ref} ≠ code on the receipt {expected_ref}")
     if found.amount is not None and claimed is not None and abs(found.amount - claimed) > 0.009:
         problems.append(f"bank amount {m(found.amount)} ≠ claimed {m(claimed)}")
@@ -656,4 +841,4 @@ async def check_online(r: Receipt, claimed: float | None, accounts: list[str] | 
         return BankCheck("error", f"{bank}: could not reach the bank site ({e.__class__.__name__})")
     if found is None:
         return BankCheck("not_found", f"{bank}: transaction {r.ref} NOT FOUND at the bank")
-    return _compare(bank, found, claimed, accounts=accounts, names=names)
+    return _compare(bank, found, claimed, r.ref, accounts=accounts, names=names)

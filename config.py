@@ -38,7 +38,10 @@ WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.getenv("WEB_PORT", "").strip() or os.getenv("PORT", "").strip() or "8080")  # Render gives PORT
 # Telegram chat (a private channel) where the database is backed up. Needed on hosts whose disk is
 # wiped on restart, like Render's free plan. See DEPLOY_RENDER.md.
-BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "").strip()
+_backup_chat = os.getenv("BACKUP_CHAT_ID", "").strip().strip("\"'").strip()
+_m = re.fullmatch(r"-*\s*(\d+)", _backup_chat)
+# Channel IDs are always negative (-100…): forgive a missing or doubled minus sign.
+BACKUP_CHAT_ID = f"-{_m.group(1)}" if _m else _backup_chat
 BACKUP_EVERY_SECONDS = int(os.getenv("BACKUP_EVERY_SECONDS", "120"))
 # Receipt pages the hidden browser may open at once (each uses memory; Render free has 512 MB).
 BROWSER_PAGES = int(os.getenv("BROWSER_PAGES", "").strip() or ("1" if ON_RENDER else "3"))

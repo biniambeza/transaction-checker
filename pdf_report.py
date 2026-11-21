@@ -5,8 +5,18 @@ import html
 from datetime import datetime
 
 import config
+import reports
 
 H = html.escape
+
+
+def _time(p: dict) -> str:
+    if p.get("time"):
+        return p["time"]
+    try:
+        return config.local_time(p["created_at"]) if p.get("created_at") else ""
+    except (TypeError, ValueError):
+        return ""
 
 
 def build_report_html(business: dict, summary: dict, payments: list[dict], period_title: str) -> str:
@@ -16,19 +26,51 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
 
     m = lambda val: f"{val:,.2f} {curr}" if val is not None else f"0.00 {curr}"
 
-    # Build Waiter Rows
+    def vt(w, new, old):
+        return w.get(new, w.get(old, 0)) or 0
+
+    # Waiters: valid / fraud / waiting per waiter
     waiter_rows = ""
     for w in summary.get("by_waiter", []):
+        fc = vt(w, "fraud_count", "rejected_count")
+        wc = w.get("waiting_count", 0)
+        fraud_style = "color:#d64545; font-weight:700;" if fc else "color:#999;"
+        fraud_amt = m(vt(w, "fraud_total", "rejected")) if fc else "—"
+        waiting_cell = f"{wc} · {m(vt(w, 'waiting_total', 'pending'))}" if wc else "—"
         waiter_rows += f"""
         <tr>
-            <td><strong>{H(w['name'] or str(w['waiter_id']))}</strong></td>
-            <td style="text-align:center;">{w['count']}</td>
-            <td style="text-align:right;"><strong>{m(w['total'])}</strong></td>
-            <td style="text-align:right; color:#2e9e5b;">{m(w['verified'])}</td>
+            <td><strong>{H(reports.waiter_name(w))}</strong></td>
+            <td style="text-align:center;">{w.get('valid_count', 0)}</td>
+            <td style="text-align:right; color:#2e9e5b;"><strong>{m(vt(w, 'valid_total', 'verified'))}</strong></td>
+            <td style="text-align:center; {fraud_style}">{fc}</td>
+            <td style="text-align:right; {fraud_style}">{fraud_amt}</td>
+            <td style="text-align:right; color:#b8760f;">{waiting_cell}</td>
         </tr>
         """
     if not waiter_rows:
-        waiter_rows = "<tr><td colspan='4' style='text-align:center; color:#888;'>No sales in this period</td></tr>"
+        waiter_rows = "<tr><td colspan='6' style='text-align:center; color:#888;'>No sales in this period</td></tr>"
+
+    # Fraud list with reasons
+    fraud_rows = ""
+    for p in payments:
+        if p.get("status") != "rejected":
+            continue
+        fraud_rows += f"""
+        <tr>
+            <td style="font-weight:600; color:#555;">#{p['id']}</td>
+            <td style="white-space:nowrap;">{H(p['day'])} {H(_time(p))}</td>
+            <td><strong>{H(p.get('waiter') or p.get('waiter_name') or str(p.get('waiter_id') or ''))}</strong></td>
+            <td><code style="background:#f4f4f4; padding:2px 4px; border-radius:4px;">{H(p.get('tx_ref') or '—')}</code></td>
+            <td style="text-align:right; font-weight:700; color:#d64545;">{m(p.get('amount'))}</td>
+            <td style="color:#d64545;">{H(reports.fraud_reason(p))}</td>
+        </tr>
+        """
+    if not fraud_rows:
+        fraud_rows = "<tr><td colspan='6' style='text-align:center; color:#888;'>No fraud in this period</td></tr>"
+
+    valid = summary.get("valid") or summary["verified"]
+    fraud = summary.get("fraud") or summary["rejected"]
+    waiting = summary.get("waiting") or summary["pending"]
 
     # Build Bank Rows
     bank_rows = ""
@@ -61,6 +103,7 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
     pay_rows = ""
     for p in payments:
         status_color = "#2e9e5b" if p["status"] == "verified" else ("#d64545" if p["status"] == "rejected" else "#d9911a")
+        label = reports.result_label(p)
         dup_tag = f"<span class='badge' style='background:#d64545;'>DUP #{p['duplicate_of']}</span> " if p.get("duplicate_of") else ""
         flags = H("; ".join(p.get("flags") or [])) if isinstance(p.get("flags"), list) else H(p.get("flags") or "")
         flag_div = f"<div style='color:#d64545; font-size:11px; margin-top:2px;'>🚩 {flags}</div>" if flags else ""
@@ -69,14 +112,14 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
         pay_rows += f"""
         <tr>
             <td style="font-weight:600; color:#555;">#{p['id']}</td>
-            <td style="white-space:nowrap;">{H(p['day'])} {H(p.get('time') or '')}</td>
-            <td><strong>{H(p.get('waiter') or p.get('waiter_name') or '')}</strong></td>
+            <td style="white-space:nowrap;">{H(p['day'])} {H(_time(p))}</td>
+            <td><strong>{H(p.get('waiter') or p.get('waiter_name') or str(p.get('waiter_id') or ''))}</strong></td>
             <td>{H(p.get('payer') or '—')}</td>
             <td><strong>{H(p.get('bank') or '—')}</strong></td>
             <td><code style="background:#f4f4f4; padding:2px 4px; border-radius:4px;">{H(p.get('tx_ref') or '—')}</code>{flag_div}{bank_note}</td>
             <td style="text-align:right; font-weight:700;">{m(p.get('amount'))}</td>
             <td style="text-align:center;">
-                {dup_tag}<span class='badge' style='background:{status_color};'>{H(p['status'].upper())}</span>
+                {dup_tag}<span class='badge' style='background:{status_color};'>{H(label)}</span>
             </td>
         </tr>
         """
@@ -137,7 +180,7 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
     }}
     .kpi-grid {{
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(3, 1fr);
         gap: 10px;
         margin-bottom: 18px;
     }}
@@ -227,45 +270,58 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
 </div>
 
 <div class="kpi-grid">
-    <div class="kpi-card">
-        <div class="kpi-lbl">Total Sales Claimed</div>
-        <div class="kpi-val">{m(summary['claimed']['total'])}</div>
-        <div style="font-size:11px; color:#555;">{summary['claimed']['count']} transactions</div>
+    <div class="kpi-card" style="border-left:4px solid #2e9e5b;">
+        <div class="kpi-lbl" style="color:#2e9e5b;">✅ Valid (counted)</div>
+        <div class="kpi-val" style="color:#2e9e5b;">{m(valid['total'])}</div>
+        <div style="font-size:11px; color:#555;">{valid['count']} valid payments</div>
     </div>
-    <div class="kpi-card" style="border-left:3px solid #2e9e5b;">
-        <div class="kpi-lbl" style="color:#2e9e5b;">Total Verified Real</div>
-        <div class="kpi-val" style="color:#2e9e5b;">{m(summary['verified']['total'])}</div>
-        <div style="font-size:11px; color:#555;">{summary['verified']['count']} verified</div>
+    <div class="kpi-card" style="border-left:4px solid #d64545;">
+        <div class="kpi-lbl" style="color:#d64545;">🚨 Fraud (not counted)</div>
+        <div class="kpi-val" style="color:#d64545;">{m(fraud['total'])}</div>
+        <div style="font-size:11px; color:#555;">{fraud['count']} fraud payments</div>
     </div>
-    <div class="kpi-card">
-        <div class="kpi-lbl">Pending Review</div>
-        <div class="kpi-val" style="color:#d9911a;">{m(summary['pending']['total'])}</div>
-        <div style="font-size:11px; color:#555;">{summary['pending']['count']} pending</div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-lbl">Problems / Flagged</div>
-        <div class="kpi-val" style="color:#d64545;">{summary['problems']['count']}</div>
-        <div style="font-size:11px; color:#d64545;">{m(summary['problems']['total'])}</div>
+    <div class="kpi-card" style="border-left:4px solid #d9911a;">
+        <div class="kpi-lbl" style="color:#b8760f;">⏳ Waiting</div>
+        <div class="kpi-val" style="color:#b8760f;">{m(waiting['total'])}</div>
+        <div style="font-size:11px; color:#555;">{waiting['count']} waiting for a decision</div>
     </div>
 </div>
 
+<div class="section-title">Waiters</div>
+<table>
+    <thead>
+        <tr>
+            <th>Waiter</th>
+            <th style="text-align:center;">Valid (n)</th>
+            <th style="text-align:right;">Valid amount</th>
+            <th style="text-align:center;">Fraud (n)</th>
+            <th style="text-align:right;">Fraud amount</th>
+            <th style="text-align:right;">Waiting</th>
+        </tr>
+    </thead>
+    <tbody>
+        {waiter_rows}
+    </tbody>
+</table>
+
+<div class="section-title" style="border-left-color:#d64545;">Fraud list</div>
+<table>
+    <thead>
+        <tr>
+            <th>#</th>
+            <th>Date &amp; Time</th>
+            <th>Waiter</th>
+            <th>Transaction Code</th>
+            <th style="text-align:right;">Amount</th>
+            <th>Reason</th>
+        </tr>
+    </thead>
+    <tbody>
+        {fraud_rows}
+    </tbody>
+</table>
+
 <div class="two-cols">
-    <div>
-        <div class="section-title">Sales by Waiter / Cashier</div>
-        <table>
-            <thead>
-                <tr>
-                    <th>Waiter / Counter</th>
-                    <th style="text-align:center;">Sales</th>
-                    <th style="text-align:right;">Total</th>
-                    <th style="text-align:right;">Verified</th>
-                </tr>
-            </thead>
-            <tbody>
-                {waiter_rows}
-            </tbody>
-        </table>
-    </div>
     <div>
         <div class="section-title">By Payment System / Bank</div>
         <table>
@@ -274,7 +330,7 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
                     <th>Bank / Wallet</th>
                     <th style="text-align:center;">Sales</th>
                     <th style="text-align:right;">Total</th>
-                    <th style="text-align:right;">Verified</th>
+                    <th style="text-align:right;">Valid</th>
                 </tr>
             </thead>
             <tbody>
@@ -282,8 +338,7 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
             </tbody>
         </table>
     </div>
-</div>
-
+    <div>
 <div class="section-title">Top Paying Customers</div>
 <table>
     <thead>
@@ -297,6 +352,8 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
         {customer_rows}
     </tbody>
 </table>
+    </div>
+</div>
 
 <div class="section-title">Transaction Ledger</div>
 <table>

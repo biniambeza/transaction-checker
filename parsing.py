@@ -70,6 +70,8 @@ def looks_like_ref(token: str, strict: bool = False) -> bool:
     t = token.strip("-")
     if not 6 <= len(t) <= 40 or not any(c.isdigit() for c in t) or DATE_RE.fullmatch(t):
         return False
+    if banks.ref_problem(t.replace("-", "").upper()):   # phone / account / date / 'ETB100' ...
+        return False
     if not any(c.isalpha() for c in t):
         # digits-only references must be long when we're guessing without a label
         return len(t.replace("-", "")) >= (10 if strict else 6)
@@ -96,16 +98,26 @@ NOT_THE_PAYMENT_RE = re.compile(
 
 
 def find_amount(text: str) -> float | None:
-    """The transferred amount — skips fees, VAT, balances and 'total debited' (which includes fees)."""
+    """The transferred amount — skips fees, VAT, balances and 'total debited' (which includes fees).
+    Amounts written with cents ('100.00') are preferred over bare numbers (often account digits)."""
     text = text or ""
-    for rx in (AMOUNT_LABEL_RE, CURRENCY_AMOUNT_RE):
-        for m in rx.finditer(text):
-            number_start = next(m.start(i) for i in range(1, len(m.groups()) + 1) if m.group(i))
-            if NOT_THE_PAYMENT_RE.search(text[max(0, m.start() - 30):number_start]):
-                continue
-            value = to_amount(_first_group(m))
-            if value:
-                return value
+    for need_cents in (True, False):
+        for rx in (AMOUNT_LABEL_RE, CURRENCY_AMOUNT_RE):
+            for m in rx.finditer(text):
+                number_start = next(m.start(i) for i in range(1, len(m.groups()) + 1) if m.group(i))
+                # look back on the same line only ('Amount: ETB 800' under 'Total Amount Debited: ...'),
+                # or the previous line too when a bare 'ETB 0.08' starts the line (wrapped 'VAT (15%) of')
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                if rx is CURRENCY_AMOUNT_RE and not text[line_start:m.start()].strip():
+                    line_start = 0
+                if NOT_THE_PAYMENT_RE.search(text[max(line_start, m.start() - 30):number_start]):
+                    continue
+                number = _first_group(m)
+                if need_cents and "." not in number:
+                    continue
+                value = to_amount(number)
+                if value:
+                    return value
     return None
 
 
@@ -119,22 +131,30 @@ def plain_amount(text: str) -> float | None:
 
 
 # ------------------------------------------------------------------ typed messages
+def _complete_ref(text: str, ref: str | None) -> str | None:
+    """A code typed with a space inside ('FT2631 13HT19') -> the whole code, when the piece alone isn't valid."""
+    if not ref or banks.valid_ref(banks.normalize_ref(ref)):
+        return ref
+    pos = text.upper().find(ref.upper())
+    return (banks.extract_ref(text[pos:]) if pos >= 0 else None) or ref
+
+
 def parse_text_entry(text: str) -> tuple[str | None, float | None]:
     """'FT25123ABC 450' / '450 FT25123ABC' / a forwarded bank SMS -> (ref, amount)."""
     text = (text or "").strip()
     ref, amount = find_ref(text, fallback=False), find_amount(text)
     if ref or amount:
-        return ref or find_ref(text, fallback=True), amount
+        return _complete_ref(text, ref or find_ref(text, fallback=True)), amount
 
     tokens = [t.strip(".;:") for t in text.split()]
     ref_tok = next((t for t in tokens if looks_like_ref(t)), None)
     for t in tokens:
-        if t is ref_tok:
-            continue
+        if t is ref_tok or banks.ref_problem(t) or len(t.replace(",", "").split(".")[0]) > 8:
+            continue        # phone numbers / long codes are not amounts
         if re.fullmatch(NUM, t):
             amount = to_amount(t)
             break
-    return (normalize_ref(ref_tok) if ref_tok else None), amount
+    return _complete_ref(text, normalize_ref(ref_tok) if ref_tok else None), amount
 
 
 def text_receipt(text: str) -> banks.Receipt:
@@ -168,8 +188,10 @@ def decode_qr(path: str) -> list[str]:
     det = cv2.QRCodeDetector()
     found: list[str] = []
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    big = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    for candidate in (img, gray, big):
+    tries = [gray]
+    if max(gray.shape[:2]) <= 2000:     # small QR codes read better enlarged
+        tries.append(cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+    for candidate in tries:
         try:
             ok, decoded, _, _ = det.detectAndDecodeMulti(candidate)
             if ok:
@@ -240,52 +262,274 @@ def analyze_qr(data: str) -> tuple[str | None, float | None, str | None]:
     return find_ref(s), find_amount(s), None
 
 
+# ------------------------------------------------------------------ OCR
+OCR_MAX_SIDE = 2000          # bigger photos are shrunk first (the server has very little CPU)
+
+
+def _gray(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = gray.shape[:2]
+    if max(h, w) > OCR_MAX_SIDE:
+        f = OCR_MAX_SIDE / max(h, w)
+        gray = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    if gray.mean() < 110:      # dark-mode screenshot: Tesseract wants dark text on light paper
+        gray = 255 - gray
+    return gray
+
+
+def _deskew(binary):
+    """Straighten a slightly rotated photo (cheap: one minAreaRect over the ink pixels)."""
+    f = min(1.0, 800 / binary.shape[1])
+    small = binary if f == 1.0 else cv2.resize(binary, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    ink = np.column_stack(np.where(small < 128))
+    if len(ink) < 200:
+        return binary
+    angle = cv2.minAreaRect(ink[:, ::-1].astype(np.float32))[-1]
+    if angle > 45:
+        angle -= 90
+    elif angle < -45:
+        angle += 90
+    if not 0.7 <= abs(angle) <= 15:
+        return binary
+    h, w = binary.shape[:2]
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+    return cv2.warpAffine(binary, m, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+
+
+def _ocr_pass(img, n: int):
+    """Pass 1: plain grayscale (small images enlarged). Pass 2 (only when pass 1 missed the code or the
+    amount): enlarged, contrast-boosted, binarised and straightened, read as one block of text."""
+    gray = _gray(img)
+    w = gray.shape[1]
+    if n == 1:
+        if w < 450:
+            gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        return gray, "--psm 3"
+    if w < 1000:
+        f = min(2.0, 1300 / w)
+        gray = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if (binary < 128).mean() > 0.5:   # mostly 'ink' = light text on a dark area
+        binary = 255 - binary
+    return _deskew(binary), "--psm 6"
+
+
+def _tesseract(img, n: int) -> str:
+    try:
+        prepared, config = _ocr_pass(img, n)
+        return pytesseract.image_to_string(prepared, config=config)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def ocr_text(path: str) -> str:
+    """Text of the image (first OCR pass only)."""
     if not OCR_AVAILABLE:
         return ""
     img = _read_image(path)
-    if img is None:
-        return ""
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    try:
-        return pytesseract.image_to_string(gray)
-    except Exception:  # noqa: BLE001
-        return ""
+    return "" if img is None else _tesseract(img, 1)
+
+
+def clean_ocr(text: str) -> str:
+    """Undo common OCR slips in money: 'ETBO.08' -> 'ETB0.08', '71 . 00' -> '71.00'."""
+    text = re.sub(r"(ETB\s?)[Oo](?=[.,]\d)", r"\g<1>0", text or "", flags=re.I)
+    return re.sub(r"(\d)\s+\.\s*(\d{2})\b", r"\1.\2", text)
+
+
+# ------------------------------------------------------------------ choosing the transaction code
+REF_LABEL_RAW_RE = re.compile(
+    r"\b(?:transaction|trans|txn|trx|tx|reference|ref|receipt|confirmation|invoice|tid)\b\.?[ \t]*"
+    r"(?:id|no|number|code|#)?\.?[ \t]*(?:is[ \t]+)?[:#=\-]?[ \t]*(?P<raw>[A-Za-z0-9|][A-Za-z0-9| \t\-]{3,32})",
+    re.I)
+NOT_A_REF_CONTEXT_RE = re.compile(
+    r"\b(?:tin|vat|reg(?:istration)?|phone|tel|mobile|account|acc|a/c|acct|branch|iban|swift|card)\b\.?\s*"
+    r"(?:no|number|#)?\.?\s*:?\s*$", re.I)
+TOKEN_SPLIT_RE = re.compile(r"[A-Za-z0-9|]+")
+
+
+def _ref_bank(ref: str) -> str | None:
+    """The bank whose strict format this code has (CBE 'FT…', telebirr, Dashen), else None."""
+    if banks.REF_RULES["CBE"].fullmatch(ref):
+        return "CBE"
+    if banks.TELEBIRR_STRICT_RE.fullmatch(ref) and any(c.isdigit() for c in ref):
+        return "telebirr"
+    if re.fullmatch(r"\d{3}[A-Z0-9]{13}", ref) and any(c.isalpha() for c in ref):
+        return "Dashen"
+    return None
+
+
+def _near_format(ref: str, bank: str | None) -> bool:
+    """A code that almost has `bank`'s shape but not quite (OCR added/lost a character)."""
+    if bank == "telebirr":
+        return 8 <= len(ref) <= 12 and ref[:2].isalpha()
+    if bank in ("CBE", "Abyssinia"):
+        return ref.startswith("FT")
+    return False
+
+
+def ref_candidates(text: str, bank: str | None = None, when=None) -> tuple[list[tuple[str, int]], list[str]]:
+    """All plausible transaction codes in OCR text, best first, plus notes about rejected look-alikes.
+
+    Candidates: codes after a 'Transaction ID / Ref No / Transaction Number' label, and codes that have a
+    bank's exact shape anywhere (CBE 'FT' + 10, joined when OCR split it; telebirr). Phone numbers,
+    accounts, dates, amounts and numbers labelled TIN/VAT/account/branch are rejected."""
+    text = text or ""
+    found: list[tuple[str, int, int]] = []          # (ref, score, position)
+    rejected: list[str] = []
+    unclear: list[str] = []
+
+    def bad_context(pos: int) -> bool:
+        line_start = text.rfind("\n", 0, pos) + 1
+        return bool(NOT_A_REF_CONTEXT_RE.search(text[max(line_start, pos - 30):pos]))
+
+    def add(ref: str | None, score: int, pos: int) -> None:
+        if ref and not any(ref == f[0] for f in found):
+            found.append((ref, score + (2 if bank and _ref_bank(ref) == bank else 0), pos))
+
+    # 1) codes after a label
+    for m in REF_LABEL_RAW_RE.finditer(text):
+        raw = m.group("raw")
+        if bad_context(m.start()):
+            continue
+        ref = banks.extract_ref(raw, bank, when) if bank in banks.REF_RULES else None
+        if not ref:
+            ref = banks.extract_ref(raw)
+            if ref and _near_format(ref, bank):
+                unclear.append(f"Transaction code not read clearly ('{ref}') — please type it.")
+                continue
+        if ref:
+            add(ref, 3 if _ref_bank(ref) else 2, m.start())
+            continue
+        first = re.split(r"[\s\-]+", raw.strip())[0]
+        if len(first) >= 5 and any(c.isdigit() for c in first):
+            why = banks.ref_problem(re.sub(r"[^A-Za-z0-9]", "", first).upper())
+            label = text[m.start():m.start("raw")].strip(" \t:#=-")
+            rejected.append(f"Ignored '{first}' after '{label}'"
+                            + (f" — looks like a {why}, not a transaction code." if why else
+                               " — not a valid transaction code."))
+
+    # 2) codes with a bank's exact shape anywhere on a line
+    for line_m in re.finditer(r"[^\n]+", text):
+        line, base = line_m.group(0), line_m.start()
+        toks = list(TOKEN_SPLIT_RE.finditer(line))
+        for i, t in enumerate(toks):
+            if bad_context(base + t.start()):
+                continue
+            tok = t.group(0)
+            if re.match(r"F[T1I7|l]", tok, re.I):   # CBE / Abyssinia 'FT…': join pieces split by OCR
+                joined, cand = tok, None
+                for j in range(i, min(i + 3, len(toks))):
+                    if j > i:
+                        gap = line[toks[j - 1].end():toks[j].start()]
+                        if not re.fullmatch(r"[ \-]{1,2}", gap):
+                            break
+                        joined += toks[j].group(0)
+                    norm = banks.normalize_ref(joined, "CBE")
+                    if len(norm) == 12:
+                        cand = norm if banks.valid_ref(norm, "CBE") else None
+                        break
+                    if len(norm) > 12:
+                        break
+                if cand:
+                    add(cand, 2, base + t.start())
+                elif 9 <= len(tok) <= 15:
+                    unclear.append(f"Transaction code not read clearly ('{tok}') — please type it.")
+            elif tok.upper() == tok and 10 == len(tok):   # telebirr codes are upper-case
+                cand = banks.normalize_ref(tok, "telebirr", when)
+                if (banks.TELEBIRR_STRICT_RE.fullmatch(cand) and sum(c.isalpha() for c in cand) >= 3
+                        and any(c.isdigit() for c in cand) and not banks.ref_problem(cand)):
+                    add(cand, 1, base + t.start())
+
+    found.sort(key=lambda f: (-f[1], f[2]))
+    notes = rejected + ([] if found else unclear)
+    return [(f[0], f[1]) for f in found], list(dict.fromkeys(notes))
+
+
+def _receipt_from_ocr(text: str) -> tuple[banks.Receipt, list[str]]:
+    """Receipt fields from one OCR text; the reference is only kept when valid. Returns (receipt, notes)."""
+    text = clean_ocr(text)
+    r = banks.parse_text(text)
+    notes: list[str] = []
+    if r.ref and not banks.valid_ref(r.ref):
+        r.ref = None
+    if not r.ref:
+        cands, notes = ref_candidates(text, r.bank, r.time)
+        if cands:
+            r.ref = cands[0][0]
+            if not r.bank:
+                r.bank = _ref_bank(r.ref)
+    if r.amount is None:
+        r.amount = find_amount(text)
+    return r, notes
 
 
 def analyze_image(path: str, caption: str = "") -> dict:
     """Everything we can learn from one receipt photo + the waiter's caption.
 
-    Returns {"receipt": banks.Receipt, "qr_data": [...], "ocr_text": str, "notes": [...]}
+    Returns {"receipt": banks.Receipt, "qr_data": [...], "ocr_text": str, "notes": [...], "tamper_flags": [...]}
+    The receipt's ref is always None or a code banks.valid_ref() accepts; rejected look-alikes are explained
+    in notes. A QR link to an unknown website is kept in receipt.url (so offline_flags can flag it), unless
+    an official bank link was found too.
     """
     result = {"qr_data": [], "ocr_text": "", "notes": [], "tamper_flags": []}
     from_image = banks.Receipt()
+    other_url = None
     for q in decode_qr(path):
         result["qr_data"].append(q)
-        official = banks.from_url(q) if q.lower().startswith(("http://", "https://")) else None
+        is_link = q.strip().lower().startswith(("http://", "https://"))
+        official = banks.from_url(q) if is_link else None
         if official:
             from_image.merge(official)
             continue
+        if is_link and not other_url:
+            other_url = q.strip()
         ref, amount, note = analyze_qr(q)
+        ref = banks.normalize_ref(ref) if ref else None
+        if ref and not banks.valid_ref(ref):
+            result["notes"].append(f"Ignored '{ref}' from the QR code — not a valid transaction code.")
+            ref = None
         from_image.merge(banks.Receipt(ref=ref, amount=amount))
         if note:
             result["notes"].append(note)
+    if not from_image.url and other_url:
+        from_image.url = other_url      # unknown website: offline_flags reports it as suspicious
 
     # Screenshot text: amount, receiver and date are usually only written there, not in the QR.
     if OCR_AVAILABLE:
-        result["ocr_text"] = ocr_text(path)
-        ocr = banks.parse_text(result["ocr_text"])
-        if not ocr.ref:
-            ocr.ref = find_ref(result["ocr_text"], fallback=False)
-        if ocr.amount is None:
-            ocr.amount = find_amount(result["ocr_text"])
+        img = _read_image(path)
+        texts, ocr, ocr_notes = [], banks.Receipt(), []
+        for n in (1, 2):           # at most 2 OCR passes; the 2nd only if the 1st missed code or amount
+            if img is None:
+                break
+            text = _tesseract(img, n)
+            texts.append(text)
+            got, notes = _receipt_from_ocr(text)
+            ocr.merge(got)
+            ocr_notes = ocr_notes or notes
+            if (ocr.ref or from_image.ref) and (ocr.amount is not None or from_image.amount is not None):
+                break
+        result["ocr_text"] = "\n---- 2nd reading ----\n".join(texts)
+        if not (ocr.ref or from_image.ref):
+            result["notes"] += ocr_notes
         if ocr.ref and from_image.ref and ocr.ref != from_image.ref:
-            alert = f"Tamper Alert: Code on screen ({ocr.ref}) differs from the QR code ({from_image.ref})!"
-            result["notes"].append(alert)
-            result["tamper_flags"].append(alert)
+            if banks.same_ref(ocr.ref, from_image.ref):
+                ocr.ref = from_image.ref      # only OCR look-alikes (0/O, 1/I...) differ: trust the QR
+            else:
+                alert = f"Tamper Alert: Code on screen ({ocr.ref}) differs from the QR code ({from_image.ref})!"
+                result["notes"].append(alert)
+                result["tamper_flags"].append(alert)
         from_image.merge(ocr)
 
     caption_r = text_receipt(caption) if caption else banks.Receipt()
+    if caption_r.ref:
+        clean = banks.normalize_ref(caption_r.ref, caption_r.bank)
+        if banks.valid_ref(clean):
+            caption_r.ref = clean
+        else:
+            result["notes"].append(f"Ignored '{caption_r.ref}' in the caption — not a valid transaction code.")
+            caption_r.ref = None
     if caption_r.amount and from_image.amount and abs(caption_r.amount - from_image.amount) > 0.009:
         result["notes"].append(
             f"Waiter wrote {caption_r.amount:,.2f} but the receipt shows {from_image.amount:,.2f} "

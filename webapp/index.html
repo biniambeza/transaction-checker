@@ -119,9 +119,43 @@
   .bar { height: 7px; border-radius: 99px; background: rgba(255,255,255,.25); margin: 12px 0 14px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: #fff; border-radius: 99px; transition: width .4s; }
   .hero-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .hs { background: rgba(255,255,255,.14); border-radius: 12px; padding: 8px 10px; }
+  .hero-stats { margin-top: 14px; }
+  .hs { background: rgba(255,255,255,.14); border-radius: 12px; padding: 8px 10px; border: 0; color: inherit;
+        text-align: left; cursor: pointer; font: inherit; min-width: 0; }
+  .hs:active { transform: scale(.97); }
   .hs b { display: block; font-size: 16px; }
-  .hs span { font-size: 11.5px; opacity: .85; }
+  .hs span { display: block; font-size: 11.5px; opacity: .9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hs span + span { font-weight: 700; opacity: 1; font-size: 12px; }
+  .hs.alarm { background: rgba(224,72,62,.55); }
+
+  /* ---------- waiters table (stacked rows on phones) ---------- */
+  .wt-row { padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .wt-row:last-child { border-bottom: 0; }
+  .wt-head { display: flex; align-items: center; gap: 10px; }
+  .wt-head .avatar { width: 32px; height: 32px; font-size: 13px; }
+  .wt-name { flex: 1; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wt-figs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
+  .wf { background: var(--bg2); border-radius: 10px; padding: 6px 8px; min-width: 0; }
+  .wf b { display: block; font-size: 14px; overflow-wrap: anywhere; }
+  .wf span { font-size: 11.5px; color: var(--hint); }
+  .wf.ok { background: var(--ok-soft); } .wf.ok b { color: var(--ok); }
+  .wf.bad { background: var(--bad-soft); } .wf.bad b, .wf.bad span { color: var(--bad); }
+  .wf.warn { background: var(--warn-soft); } .wf.warn b { color: var(--warn); }
+  .wf.zero b { color: var(--hint); font-weight: 600; }
+
+  /* ---------- fraud ---------- */
+  .fraud-reason { margin-top: 7px; padding: 8px 10px; border-radius: 10px; background: var(--bad-soft); color: var(--bad);
+                  border-left: 3px solid var(--bad); font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; }
+  .fraud-reason small { display: block; font-size: 11.5px; font-weight: 600; opacity: .8; text-transform: uppercase; letter-spacing: .03em; }
+  .tx-amt.struck { text-decoration: line-through; color: var(--hint); }
+  .reject-box { margin-top: 10px; padding: 10px; border-radius: 12px; background: var(--bad-soft); }
+  .reject-box .lbl { font-size: 13px; font-weight: 700; color: var(--bad); margin-bottom: 8px; }
+  .reject-box .reasons { display: flex; flex-direction: column; gap: 6px; }
+  .reject-box .reasons .btn { background: var(--bg); color: var(--text); justify-content: flex-start; white-space: normal; text-align: left; }
+  .reject-box .edit-row { margin-top: 8px; }
+  .reject-box .edit-row input { background: var(--bg); }
+  .chip.on[data-filter="fraud"] { background: var(--bad); color: #fff; }
+  .chip.on[data-filter="valid"] { background: var(--ok); color: #fff; }
 
   .alert { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; border: 0; cursor: pointer;
            background: var(--warn-soft); color: var(--text); border-radius: 14px; padding: 13px 14px; margin-bottom: 14px; }
@@ -312,6 +346,11 @@
       <div class="hero" id="hero"></div>
       <div id="attention"></div>
 
+      <div class="card hidden" id="waitersCard">
+        <div class="card-title"><h2>Waiters</h2><span class="sub">✅ valid · 🚨 fraud · ⏳ waiting</span></div>
+        <div id="waiterTable"></div>
+      </div>
+
       <div class="btn-row hidden" id="downloads" style="margin-bottom:14px">
         <button class="btn plain" id="btnPdf">📄 PDF report</button>
         <button class="btn plain" id="export">📊 Excel (CSV)</button>
@@ -320,8 +359,7 @@
       <div class="card hidden" id="breakdownCard">
         <div class="card-title"><h2>Breakdown</h2></div>
         <div class="bk-tabs" id="bkTabs">
-          <button class="chip on" data-bk="waiter">Waiters</button>
-          <button class="chip" data-bk="bank">Banks</button>
+          <button class="chip on" data-bk="bank">Banks</button>
           <button class="chip" data-bk="customer">Customers</button>
         </div>
         <div id="breakdown"></div>
@@ -340,7 +378,7 @@
       <div class="card">
         <div class="card-title">
           <h2 id="ledgerTitle">Transactions</h2>
-          <button class="btn sm soft hidden" id="verifyAll">✓ Verify all clean</button>
+          <button class="btn sm soft hidden" id="verifyAll">✓ Mark clean ones valid</button>
         </div>
         <div class="search"><input id="search" type="search" placeholder="Search code, waiter, amount, customer…"></div>
         <div class="chips" id="chips"></div>
@@ -420,21 +458,25 @@ const money = (v) => v == null ? "—" : fmt(v) + " " + CURRENCY;
 const state = {
   me: null, role: "guest", activeBizId: null,
   periodType: "day", periodValue: "", data: null,
-  filter: "all", q: "", editing: null, open: new Set(), bk: "waiter",
+  filter: "all", q: "", editing: null, rejecting: null, open: new Set(), bk: "bank",
 };
 
 const CHECK_ICONS = { ok: "✅", mismatch: "🔴", not_found: "🔴", error: "⚠️", unsupported: "ℹ️" };
-const STATUS_LABEL = { pending: "⏳ To review", verified: "✓ Verified", rejected: "✗ Rejected" };
+const STATUS_LABEL = { pending: "⏳ Waiting", verified: "✅ Valid", rejected: "🚨 Fraud" };
 
+// The three lists the owner works with (always shown, with counts), then helper filters shown when non-empty.
+const MAIN_FILTERS = new Set(["all", "valid", "fraud", "waiting"]);
 const FILTERS = [
   ["all", "All", () => true],
-  ["pending", "To review", (p) => p.status === "pending" && !p.duplicate_of],
+  ["valid", "✅ Valid", (p) => p.status === "verified"],
+  ["fraud", "🚨 Fraud", (p) => p.status === "rejected"],
+  ["waiting", "⏳ Waiting", (p) => p.status === "pending" && !p.duplicate_of],
   ["problems", "🚩 Problems", (p) => p.problem],
-  ["verified", "Verified", (p) => p.status === "verified"],
-  ["rejected", "Rejected", (p) => p.status === "rejected"],
-  ["dup", "Duplicates", (p) => p.duplicate_of && p.status === "pending"],
-  ["missing", "Missing info", (p) => p.status !== "rejected" && (p.amount == null || !p.tx_ref)],
+  ["dup", "♻️ Duplicates", (p) => p.duplicate_of && p.status === "pending"],
+  ["missing", "❓ Missing info", (p) => p.status !== "rejected" && (p.amount == null || !p.tx_ref)],
 ];
+const filterFn = (key) => (FILTERS.find((f) => f[0] === key) || FILTERS[0])[2];
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 const TABS = {
   superadmin: [["viewStores", "🏢", "Stores"], ["viewSales", "📊", "Sales"], ["viewAddOwner", "➕", "Add owner"]],
@@ -526,6 +568,7 @@ async function init() {
     }
     const isOwnerView = me.is_superadmin || me.role === "owner";
     $("#downloads").classList.toggle("hidden", !isOwnerView);
+    $("#waitersCard").classList.toggle("hidden", !isOwnerView);
     $("#breakdownCard").classList.toggle("hidden", !isOwnerView);
     $("#verifyAll").classList.toggle("hidden", !isOwnerView);
 
@@ -656,26 +699,25 @@ function render() {
   const { summary: s, payments } = state.data;
   const waiter = state.role === "waiter";
 
-  // Hero: how much is confirmed real out of what was claimed
-  const claimed = s.claimed.total || 0, verified = s.verified.total || 0;
-  const pct = claimed > 0 ? Math.min(100, Math.round(verified / claimed * 100)) : 0;
+  // Hero: the VALID total leads; Fraud and Waiting next to it (tap a tile to open that list)
+  const valid = s.valid || s.verified, fraud = s.fraud || s.rejected, wait = s.waiting || s.pending;
   $("#hero").innerHTML = `
-    <div class="lbl">${waiter ? "My verified sales" : "Verified sales"}</div>
-    <div class="big num">${fmt(verified)}<small>${esc(CURRENCY)}</small></div>
-    <div class="of num">of ${money(claimed)} sent · ${s.claimed.count} payment${s.claimed.count === 1 ? "" : "s"}</div>
-    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="lbl">✅ ${waiter ? "My valid payments" : "Valid — counted in your total"}</div>
+    <div class="big num">${fmt(valid.total)}<small>${esc(CURRENCY)}</small></div>
+    <div class="of num">${plural(valid.count, "valid payment")}${wait.count ? ` · ${money(wait.total)} still waiting` : ""}</div>
     <div class="hero-stats">
-      <div class="hs"><b class="num">${s.pending.count}</b><span>To review</span></div>
-      <div class="hs"><b class="num">${s.rejected.count}</b><span>Rejected</span></div>
-      <div class="hs"><b class="num">${waiter ? s.verified.count : s.problems.count}</b><span>${waiter ? "Verified" : "Problems"}</span></div>
+      <button class="hs" data-jump="valid"><b class="num">✅ ${valid.count}</b><span>Valid</span><span class="num">${fmt(valid.total)}</span></button>
+      <button class="hs ${fraud.count ? "alarm" : ""}" data-jump="fraud"><b class="num">🚨 ${fraud.count}</b><span>Fraud</span><span class="num">${fmt(fraud.total)}</span></button>
+      <button class="hs" data-jump="waiting"><b class="num">⏳ ${wait.count}</b><span>Waiting</span><span class="num">${fmt(wait.total)}</span></button>
     </div>`;
 
   // What needs attention
   const att = [];
-  if (!waiter && s.problems.count) att.push(["bad", "🚩", `${s.problems.count} payment${s.problems.count === 1 ? "" : "s"} with problems`, "Wrong account, bank couldn't confirm, or edited photo", "problems"]);
-  if (!waiter && s.duplicates.count) att.push(["bad", "♻️", `${s.duplicates.count} duplicate receipt${s.duplicates.count === 1 ? "" : "s"}`, "The same receipt was sent more than once", "dup"]);
-  const toReview = payments.filter(FILTERS[1][2]).length;
-  if (!waiter && toReview) att.push(["", "⏳", `${toReview} payment${toReview === 1 ? "" : "s"} to review`, "Tap to verify or reject", "pending"]);
+  if (!waiter && fraud.count) att.push(["bad", "🚨", `${plural(fraud.count, "fraud payment")} · ${money(fraud.total)}`, "Not counted in your total. Tap to see why.", "fraud"]);
+  if (!waiter && s.problems.count) att.push(["bad", "🚩", `${plural(s.problems.count, "waiting payment")} with problems`, "Wrong account, bank couldn't confirm, or edited photo", "problems"]);
+  if (!waiter && s.duplicates.count) att.push(["bad", "♻️", plural(s.duplicates.count, "duplicate receipt"), "The same receipt was sent more than once", "dup"]);
+  const toReview = payments.filter(filterFn("waiting")).length;
+  if (!waiter && toReview) att.push(["", "⏳", `${plural(toReview, "payment")} waiting for you`, "Tap to mark each one valid or fraud", "waiting"]);
   if (s.missing_amount || s.missing_ref) att.push(["", "❓", "Some payments are missing info", `${s.missing_amount} without amount · ${s.missing_ref} without code`, "missing"]);
   $("#attention").innerHTML = att.map(([cls, ic, t, sub, f]) =>
     `<button class="alert ${cls}" data-jump="${f}"><span class="ic">${ic}</span><div><b>${t}</b><span>${sub}</span></div><span class="go">›</span></button>`).join("");
@@ -689,15 +731,15 @@ function render() {
     else diff.innerHTML = `<div class="diff bad">${s.difference < 0 ? "🔴 Missing from the bank:" : "🟡 Extra in the bank:"} ${money(Math.abs(s.difference))}</div>`;
   }
 
-  if (!waiter) renderBreakdown();
+  if (!waiter) { renderWaiters(); renderBreakdown(); }
 
   // Chips and list
   $("#chips").innerHTML = FILTERS.map(([key, label, fn]) => {
     const n = payments.filter(fn).length;
-    if (key !== "all" && key !== state.filter && !n) return "";
+    if (!MAIN_FILTERS.has(key) && key !== state.filter && !n) return "";
     return `<button class="chip ${state.filter === key ? "on" : ""}" data-filter="${key}">${label}<span class="c">${n}</span></button>`;
   }).join("");
-  const fn = (FILTERS.find((f) => f[0] === state.filter) || FILTERS[0])[2];
+  const fn = filterFn(state.filter);
   const q = state.q.trim().toLowerCase();
   const rows = payments.filter(fn).filter((p) => !q ||
     [p.tx_ref, p.waiter, p.payer, p.bank, p.amount, p.id, p.raw_text].some((v) => String(v ?? "").toLowerCase().includes(q)))
@@ -710,9 +752,7 @@ function render() {
 function renderBreakdown() {
   const s = state.data.summary;
   document.querySelectorAll("#bkTabs .chip").forEach((c) => c.classList.toggle("on", c.dataset.bk === state.bk));
-  const rows = state.bk === "waiter" ? (s.by_waiter || []).map((w) => [w.name || String(w.waiter_id), w.verified,
-                 `received · ${fmt(w.pending || 0)} waiting` + (w.rejected_count ? ` · 🚨 ${w.rejected_count} fraud` : "")])
-             : state.bk === "bank" ? (s.by_bank || []).map((b) => [b.bank, b.total, `${b.count} payment${b.count === 1 ? "" : "s"}`])
+  const rows = state.bk === "bank" ? (s.by_bank || []).map((b) => [b.bank, b.total, `${b.count} payment${b.count === 1 ? "" : "s"}`])
              : (s.by_customer || []).map((c) => [c.name, c.total, `${c.count} payment${c.count === 1 ? "" : "s"}`]);
   const max = Math.max(1, ...rows.map((r) => r[1] || 0));
   $("#breakdown").innerHTML = rows.length ? rows.map(([name, total, sub]) => `
@@ -720,6 +760,34 @@ function renderBreakdown() {
       <div class="bk-top"><span><b>${esc(name || "Unknown")}</b> <span class="n">${esc(sub)}</span></span><b class="num">${money(total)}</b></div>
       <div class="bk-bar"><i style="width:${Math.round((total || 0) / max * 100)}%"></i></div>
     </div>`).join("") : `<div class="empty" style="padding:16px">Nothing to show for this period.</div>`;
+}
+
+// Per waiter: valid (counted), fraud and waiting — stacked rows so it reads well on a phone
+function renderWaiters() {
+  const list = state.data.summary.by_waiter || [];
+  $("#waiterTable").innerHTML = list.length ? list.map((w) => {
+    const name = w.name || String(w.waiter_id);
+    const vc = w.valid_count ?? 0, vt = w.valid_total ?? w.verified ?? 0;
+    const fc = w.fraud_count ?? w.rejected_count ?? 0, ft = w.fraud_total ?? w.rejected ?? 0;
+    const wc = w.waiting_count ?? 0, wt = w.waiting_total ?? w.pending ?? 0;
+    return `<div class="wt-row">
+      <div class="wt-head">${avatar(name, w.waiter_id)}<span class="wt-name">${esc(name)}</span></div>
+      <div class="wt-figs">
+        <div class="wf ${vc ? "ok" : "zero"}"><b class="num">${vc ? fmt(vt) : "—"}</b><span>✅ ${vc} valid</span></div>
+        <div class="wf ${fc ? "bad" : "zero"}"><b class="num">${fc ? fmt(ft) : "—"}</b><span>🚨 ${fc} fraud</span></div>
+        <div class="wf ${wc ? "warn" : "zero"}"><b class="num">${wc ? fmt(wt) : "—"}</b><span>⏳ ${wc} waiting</span></div>
+      </div>
+    </div>`;
+  }).join("") : `<div class="empty" style="padding:16px">No payments from waiters in this period.</div>`;
+}
+
+// Reasons the owner can pick when marking a payment as fraud; what the checks found comes first.
+function rejectReasons(p) {
+  const out = p.flags.map((f) => f.replace(/^FRAUD:\s*/i, "")).map((f) => f.charAt(0).toUpperCase() + f.slice(1));
+  if ((p.bank_check === "mismatch" || p.bank_check === "not_found") && p.bank_check_msg) out.push(p.bank_check_msg);
+  if (p.duplicate_of) out.push(`Receipt already used (same as #${p.duplicate_of})`);
+  out.push("Money not received in our account", "Fake or edited receipt", "Wrong amount");
+  return [...new Set(out)].slice(0, 5);
 }
 
 function txCard(p) {
@@ -730,8 +798,24 @@ function txCard(p) {
   const details = [p.payer && `From: ${p.payer}`, p.receiver && `To: ${p.receiver}`, p.receiver_account && `Account: ${p.receiver_account}`,
                    p.receipt_time && `Receipt time: ${p.receipt_time}`, p.raw_text].filter(Boolean).join("\n");
 
+  const fraud = p.status === "rejected";
+  // On fraud cards the reason box already says it; don't repeat the same text below.
+  const flags = fraud ? p.flags.filter((f) => !/^FRAUD/i.test(f) && f !== p.fraud_reason) : p.flags;
+  const showCheckMsg = p.bank_check_msg && !(fraud && p.bank_check_msg === p.fraud_reason);
+
   let actions = "";
-  if (owner && editing) {
+  if (owner && state.rejecting === p.id) {
+    actions = `<div class="reject-box">
+      <div class="lbl">🚨 Why is this fraud?</div>
+      <div class="reasons">${rejectReasons(p).map((r) =>
+        `<button class="btn sm" data-act="rejectwith" data-reason="${esc(r)}">${esc(r)}</button>`).join("")}</div>
+      <div class="edit-row">
+        <input data-reason-input maxlength="300" placeholder="Other reason (optional)">
+        <button class="btn sm bad" data-act="rejectother" style="background:var(--bad);color:#fff">Mark fraud</button>
+        <button class="btn sm plain" data-act="cancelreject" style="background:var(--bg)">Cancel</button>
+      </div>
+    </div>`;
+  } else if (owner && editing) {
     actions = `<div class="edit-row">
       <input data-f="tx_ref" value="${esc(p.tx_ref ?? "")}" placeholder="Transaction code">
       <input data-f="amount" type="number" step="0.01" inputmode="decimal" value="${p.amount ?? ""}" placeholder="Amount">
@@ -739,12 +823,12 @@ function txCard(p) {
     </div>`;
   } else if (owner) {
     actions = `<div class="tx-actions">
-      ${p.status !== "verified" ? `<button class="btn sm ok" data-act="verified">✓ Verify</button>` : ""}
-      ${p.status !== "rejected" ? `<button class="btn sm bad" data-act="rejected">✗ Reject</button>` : ""}
+      ${p.status !== "verified" ? `<button class="btn sm ok" data-act="verified">✓ Valid</button>` : ""}
+      ${p.status !== "rejected" ? `<button class="btn sm bad" data-act="reject">✗ Fraud</button>` : ""}
       <button class="btn sm plain" data-act="more">${open ? "Less" : "More ⋯"}</button>
     </div>
     ${open ? `<div class="more-box"><div class="tx-actions" style="margin-top:0">
-      ${p.status !== "pending" ? `<button class="btn sm plain" data-act="pending">↺ Back to review</button>` : ""}
+      ${p.status !== "pending" ? `<button class="btn sm plain" data-act="pending">↺ Back to waiting</button>` : ""}
       ${p.duplicate_of && p.status === "pending" ? `<button class="btn sm plain" data-act="notdup">Not a duplicate</button>` : ""}
       <button class="btn sm plain" data-act="edit">✎ Edit code / amount</button>
       ${p.tx_ref || p.receipt_url ? `<button class="btn sm plain" data-act="check">🏦 Check with bank</button>` : ""}
@@ -759,15 +843,16 @@ function txCard(p) {
                   : `<div class="thumb">🧾</div>`}
     <div class="tx-body">
       <div class="tx-l1">
-        <span class="tx-amt num ${p.amount != null ? "" : "missing"}">${p.amount != null ? money(p.amount) : "No amount"}</span>
+        <span class="tx-amt num ${p.amount != null ? (fraud ? "struck" : "") : "missing"}">${p.amount != null ? money(p.amount) : "No amount"}</span>
         <span class="pill ${p.duplicate_of && p.status === "pending" ? "dup" : p.status}">${p.duplicate_of && p.status === "pending" ? "♻️ Duplicate" : STATUS_LABEL[p.status] || esc(p.status)}</span>
       </div>
       <div class="tx-ref mono ${p.tx_ref ? "" : "missing"}">${esc(p.tx_ref || "No transaction code")}</div>
       <div class="tx-meta">
         <span>${esc(p.bank || "Bank")}</span>·<span>${esc(p.time)}</span>${owner ? `·<span>👤 ${esc(p.waiter)}</span>` : ""}${p.payer && owner ? `·<span>from ${esc(p.payer)}</span>` : ""}
       </div>
-      ${p.flags.map((f) => `<div class="msg bad">🚩 ${esc(f)}</div>`).join("")}
-      ${p.bank_check_msg ? `<div class="msg ${checkCls}">${CHECK_ICONS[p.bank_check] || "ℹ️"} ${esc(p.bank_check_msg)}</div>` : ""}
+      ${fraud ? `<div class="fraud-reason"><small>🚨 Fraud — not counted</small>${esc(p.fraud_reason || "No reason recorded")}</div>` : ""}
+      ${flags.map((f) => `<div class="msg bad">🚩 ${esc(f)}</div>`).join("")}
+      ${showCheckMsg ? `<div class="msg ${checkCls}">${CHECK_ICONS[p.bank_check] || "ℹ️"} ${esc(p.bank_check_msg)}</div>` : ""}
       ${p.note ? `<div class="msg">ℹ️ ${esc(p.note)}</div>` : ""}
       ${actions}
     </div>
@@ -936,10 +1021,10 @@ $("#saveBank").addEventListener("click", async () => {
 });
 
 $("#verifyAll").addEventListener("click", async () => {
-  if (!await confirmMsg("Mark every clean payment that's waiting for review as verified? Flagged ones are skipped.")) return;
+  if (!await confirmMsg("Mark every clean waiting payment as valid? Flagged ones are skipped.")) return;
   await busy($("#verifyAll"), async () => {
     const r = await api(`api/day/${state.periodValue}/verify-all?business_id=${state.activeBizId}`, "POST");
-    haptic("success"); toast(`${r.updated} payment${r.updated === 1 ? "" : "s"} verified`);
+    haptic("success"); toast(`${r.updated} payment${r.updated === 1 ? "" : "s"} marked valid`);
     await loadReport();
   });
 });
@@ -965,6 +1050,8 @@ $("#list").addEventListener("click", async (e) => {
   if (act === "more") { state.open.has(id) ? state.open.delete(id) : state.open.add(id); render(); return; }
   if (act === "edit") { state.editing = id; render(); return; }
   if (act === "cancel") { state.editing = null; render(); return; }
+  if (act === "reject") { state.rejecting = id; render(); return; }
+  if (act === "cancelreject") { state.rejecting = null; render(); return; }
   if (act === "open") { tg ? tg.openLink(btn.dataset.url) : window.open(btn.dataset.url, "_blank"); return; }
   await busy(btn, async () => {
     if (act === "check") {
@@ -979,10 +1066,16 @@ $("#list").addEventListener("click", async (e) => {
       state.editing = null; toast("Saved");
     } else if (act === "notdup") {
       await api(`api/payments/${id}`, "PATCH", {clear_duplicate: true}); toast("Marked as not a duplicate");
+    } else if (act === "rejectwith" || act === "rejectother") {
+      const input = btn.closest(".tx").querySelector("[data-reason-input]");
+      const reason = act === "rejectwith" ? btn.dataset.reason : (input ? input.value.trim() : "");
+      await api(`api/payments/${id}`, "PATCH", {status: "rejected", reason});
+      state.rejecting = null;
+      haptic("warning"); toast("Moved to the fraud list");
     } else {
       await api(`api/payments/${id}`, "PATCH", {status: act});
-      haptic(act === "rejected" ? "warning" : "success");
-      toast(act === "verified" ? "Verified ✓" : act === "rejected" ? "Rejected" : "Moved back to review");
+      haptic("success");
+      toast(act === "verified" ? "Valid ✓ — counted in your total" : "Moved back to waiting");
     }
     await loadReport();
   });

@@ -156,6 +156,8 @@ def _serialize(p: dict) -> dict:
         "tx_ref": p["tx_ref"],
         "amount": p["amount"],
         "status": p["status"],
+        # Why it is in the fraud list (only for rejected payments); older rows fall back to flags / bank message.
+        "fraud_reason": reports.fraud_reason(p) if p["status"] == "rejected" else None,
         "duplicate_of": p["duplicate_of"],
         "note": p["note"],
         "bank": p.get("bank"),
@@ -525,6 +527,13 @@ async def api_update_payment(request: web.Request) -> web.Response:
             raise web.HTTPBadRequest(text="Bad status")
         changes["status"] = body["status"]
         changes["reviewed_at"] = config.now_utc().isoformat()
+        if body["status"] == "rejected":
+            # Owner's own words if given; otherwise keep a reason already stored (e.g. by the bot).
+            reason = (_str(body, "reason") or _str(body, "fraud_reason"))[:300]
+            if reason or not p.get("fraud_reason") or p["status"] != "rejected":
+                changes["fraud_reason"] = reason or "Rejected by owner"
+        else:
+            changes["fraud_reason"] = None  # valid or back to waiting: no longer in the fraud list
     if "amount" in body:
         amount = body["amount"]
         if amount in (None, ""):

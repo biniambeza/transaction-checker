@@ -107,6 +107,7 @@ NEW_PAYMENT_COLUMNS = {
     "receipt_time": "TEXT", "flags": "TEXT", "bank_check": "TEXT", "bank_check_msg": "TEXT", "checked_at": "TEXT",
     "business_id": "INTEGER", "month": "TEXT", "year": "TEXT", "deleted_at": "TEXT",
     "photo_file_id": "TEXT",  # Telegram's id for the photo: lets us fetch it again if the disk was wiped
+    "fraud_reason": "TEXT",   # why a payment is in the fraud list (status='rejected'), in plain words
 }
 NEW_USER_COLUMNS = {
     "active_business_id": "INTEGER", "is_superadmin": "INTEGER NOT NULL DEFAULT 0",
@@ -649,11 +650,16 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
     for r in rows:  # every waiter who sent something, including only-rejected (fraud) ones
         w = by_waiter.setdefault(r["waiter_id"], {"waiter_id": r["waiter_id"], "name": r["waiter_name"],
                                                   "count": 0, "total": 0.0, "verified": 0.0, "pending": 0.0,
-                                                  "rejected": 0.0, "rejected_count": 0})
+                                                  "rejected": 0.0, "rejected_count": 0,
+                                                  "valid_count": 0, "valid_total": 0.0,
+                                                  "fraud_count": 0, "fraud_total": 0.0,
+                                                  "waiting_count": 0, "waiting_total": 0.0})
         amt = r["amount"] or 0
         if r["status"] == "rejected":
             w["rejected_count"] += 1
             w["rejected"] = round(w["rejected"] + amt, 2)
+            w["fraud_count"] += 1
+            w["fraud_total"] = round(w["fraud_total"] + amt, 2)
             continue
         if is_excluded(r):
             continue
@@ -661,8 +667,12 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
         w["total"] = round(w["total"] + amt, 2)
         if r["status"] == "verified":
             w["verified"] = round(w["verified"] + amt, 2)
+            w["valid_count"] += 1
+            w["valid_total"] = round(w["valid_total"] + amt, 2)
         else:
             w["pending"] = round(w["pending"] + amt, 2)
+            w["waiting_count"] += 1
+            w["waiting_total"] = round(w["waiting_total"] + amt, 2)
 
     for r in counted:
         b = r.get("bank") or "Other"
@@ -690,6 +700,10 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
         "day": val,  # backwards compatibility
         "count": len(rows),
         "claimed": claimed,
+        # The three lists the owner works with: Valid (counted in the total), Fraud, Waiting for a decision.
+        "valid": agg(lambda r: r["status"] == "verified"),
+        "fraud": agg(lambda r: r["status"] == "rejected"),
+        "waiting": agg(lambda r: r["status"] == "pending" and r["duplicate_of"] is None),
         "verified": agg(lambda r: r["status"] == "verified"),
         "pending": agg(lambda r: r["status"] == "pending" and r["duplicate_of"] is None),
         "rejected": agg(lambda r: r["status"] == "rejected"),

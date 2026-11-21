@@ -172,49 +172,36 @@ def parse_period_arg(args: list[str]) -> tuple[str, str] | tuple[None, None]:
     return None, None
 
 
-async def check_duplicate(bot, pid: int, ref: str | None, who: str, business_id: int, url: str | None = None) -> str:
-    """Flags entry if tx_ref or QR link was submitted before. Detects cross-store duplicate attempts."""
-    dup, same_biz = (None, True)
-    what = ""
-    if ref:
-        dup, same_biz = db.find_duplicate(ref, pid, business_id)
-        what = f"code <code>{H(ref)}</code>"
-    if not dup and url:
-        dup, same_biz = db.find_duplicate_url(url, pid, business_id)
-        what = "this receipt (same QR code)"
-
-    if not dup:
-        return ""
-
-    db.update_payment(pid, duplicate_of=dup["id"])
-
-    if same_biz:
-        warning = (f"⚠️ <b>DUPLICATE</b>: {what} was already sent as #{dup['id']} "
-                   f"by {H(dup['waiter_name'])} ({config.local_datetime(dup['created_at'])}).")
-    else:
-        warning = (f"🚨 <b>CROSS-STORE FRAUD ALERT</b>: {what} was already redeemed at "
-                   f"<b>{H(dup.get('business_name') or 'another business')}</b> (#{dup['id']} on {dup['day']})!")
-
-    await notify_business_owners(bot, business_id, f"🚨 {warning}\nNew entry #{pid} from {H(who)}.")
-    return warning
-
-
 FRAUD_FLAG = banks.FRAUD_FLAG
 
 
-def fraud_alert_text(pid: int, who: str, amount: float | None, receiver: str, biz: dict,
-                     details: list[str] | None = None) -> str:
-    amount_s = config.money(amount, biz.get("currency")) if amount is not None else "❓ not read"
-    return (
-        f"🚨 <b>FRAUD ALERT — PAYMENT #{pid} NOT REGISTERED</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 Waiter: <b>{H(who)}</b>\n"
-        f"💰 Amount: <b>{amount_s}</b>\n"
-        f"📥 Paid to: <b>{H(receiver)}</b>\n"
-        f"❌ This money did <b>not</b> go to your saved account, so it is <b>not</b> added to your total.\n"
-        + "".join(f"• {H(d)}\n" for d in (details or []) if d)
-        + "<i>If this is a mistake (for example a misread photo), open the dashboard and tap Verify.</i>"
-    )
+# ------------------------------------------------------------------ the three lists: VALID / FRAUD / WAITING
+def fraud_alert_text(p: dict, details: list[str] | None = None) -> str:
+    """The owner's 🚨 alert for a payment that went to the FRAUD list (sent with the photo)."""
+    curr = p.get("business_currency") or config.CURRENCY
+    who = p.get("waiter_name") or f"Waiter {p['waiter_id']}"
+    amount_s = config.money(p["amount"], curr) if p["amount"] is not None else "❓ not read"
+    reason = verify.fraud_reason_of(p)
+    lines = [
+        f"🚨 <b>FRAUD ALERT — PAYMENT #{p['id']} NOT COUNTED</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"❌ <b>{H(reason)}</b>",
+        f"👤 Waiter: <b>{H(who)}</b>",
+        f"💰 Amount: <b>{amount_s}</b>",
+    ]
+    if p.get("tx_ref"):
+        lines.append(f"🔢 Reference: <code>{H(p['tx_ref'])}</code>")
+    if _receiver(p):
+        lines.append(f"📥 Paid to: {H(_receiver(p))}")
+    lines.append("It is <b>not</b> added to your total.")
+    lines += [f"• {H(d)}" for d in (details or []) if d and d != reason]
+    lines.append("<i>If this is a mistake (for example a misread photo), open the dashboard and tap Verify.</i>")
+    return "\n".join(lines)
+
+
+async def alert_fraud(bot, pid: int, details: list[str] | None = None) -> None:
+    p = db.get_payment(pid)
+    await notify_business_owners(bot, p["business_id"], fraud_alert_text(p, details), photo_path=p.get("photo_path"))
 
 
 async def alert_flags(bot, pid: int, flags: list[str], who: str, business_id: int) -> None:
@@ -227,6 +214,46 @@ def _receiver(p: dict) -> str | None:
     if not (p.get("receiver") or p.get("receiver_account")):
         return None
     return banks.receiver_label(banks.Receipt(receiver=p.get("receiver"), receiver_account=p.get("receiver_account")))
+
+
+def _flags(p: dict) -> list[str]:
+    return [f for f in (p.get("flags") or "").split("; ") if f]
+
+
+def waiting_reason(p: dict) -> str:
+    """Why a payment is in the WAITING list (not counted yet), in plain words."""
+    if not p.get("tx_ref") and not p.get("receipt_url"):
+        return "the transaction code could not be read"
+    old = next((f for f in _flags(p) if f.lower().startswith("old receipt")), None)
+    if old:
+        return old[0].lower() + old[1:]
+    check = p.get("bank_check")
+    if check == "ok":
+        if _flags(p):
+            return "the bank confirmed it, but it needs the owner's check: " + _flags(p)[0]
+        if not config.AUTO_VERIFY:
+            return "the bank confirmed it — waiting for the owner's OK"
+        return "the bank confirmed it, but the receiver couldn't be matched to the store's account"
+    if check == "error":
+        return "the bank could not be reached"
+    if check == "unsupported":
+        return "this payment can't be checked with the bank automatically"
+    if p.get("duplicate_of"):
+        return f"same code as #{p['duplicate_of']}"
+    if p["amount"] is None:
+        return "the amount could not be read"
+    return "not checked with the bank yet"
+
+
+def outcome_line(p: dict, checking: bool = False) -> str:
+    """The waiter's one-line result: Valid / Not accepted / Waiting."""
+    if p["status"] == "verified":
+        return "✅ <b>Valid — added to the total</b>"
+    if p["status"] == "rejected":
+        return f"🚨 <b>Not accepted — {H(verify.fraud_reason_of(p))}</b>"
+    if checking:
+        return "🏦 <i>Checking with the bank…</i>"
+    return f"⏳ <b>Waiting — {H(waiting_reason(p))}</b>"
 
 
 def entry_text(p: dict, extra: list[str], checking: bool, title: str = "Saved") -> str:
@@ -243,18 +270,17 @@ def entry_text(p: dict, extra: list[str], checking: bool, title: str = "Saved") 
         lines.append(f"From: <b>{H(p['payer'])}</b>")
     if _receiver(p):
         lines.append(f"To: {H(_receiver(p))}")
-    lines += [f"🚩 {H(f)}" for f in (p.get("flags") or "").split("; ") if f]
+    if p["status"] != "rejected":  # a fraud entry shows its reason below instead
+        lines += [f"🚩 {H(f)}" for f in _flags(p)]
     lines += [x for x in extra if x]
-    if p.get("bank_check_msg"):
+    if p.get("bank_check_msg") and p["status"] != "rejected":
         lines.append(f"{CHECK_ICONS.get(p['bank_check'], 'ℹ️')} {H(p['bank_check_msg'])}")
-    elif checking:
-        lines.append("🏦 <i>Checking with the bank…</i>")
-    if p["status"] == "verified":
-        lines.append("✅ <b>Verified Real</b>")
-    elif p["status"] == "rejected":
-        lines.append("❌ <b>REJECTED / INVALID</b>")
-    if (p["tx_ref"] is None or p["amount"] is None) and not checking and p.get("bank_check") != "ok":
-        lines.append("\n↩️ <i>Reply to this message with the missing amount and/or code.</i>")
+    lines.append(outcome_line(p, checking))
+    if p["status"] == "pending" and not checking:
+        if not p["tx_ref"] and not p.get("receipt_url"):
+            lines.append("↩️ <i>Reply to this message with the transaction code.</i>")
+        elif p["amount"] is None:
+            lines.append("↩️ <i>Reply to this message with the amount.</i>")
     return "\n".join(lines)
 
 
@@ -267,12 +293,8 @@ def batch_text(pids: list[int], extras: dict, checking: bool, footer: list[str])
         curr = p.get("business_currency") or config.CURRENCY
         line = f"🧾 #{pid} <code>{H(p['tx_ref'])}</code> · " + (
             config.money(p["amount"], curr) if p["amount"] is not None else "❓ amount")
-        if p.get("bank_check_msg"):
-            line += f"\n   {CHECK_ICONS.get(p['bank_check'], 'ℹ️')} {H(p['bank_check_msg'])}"
-        elif checking:
-            line += "  🏦…"
-        line += "".join(f"\n   🚩 {H(f)}" for f in (p.get("flags") or "").split("; ") if f)
         line += "".join(f"\n   {x}" for x in extras.get(pid, []) if x)
+        line += f"\n   {outcome_line(p, checking and p['status'] == 'pending')}"
         lines.append(line)
     return "\n".join(lines + footer)
 
@@ -287,21 +309,14 @@ def owner_payment_text(p: dict) -> str:
     receiver = _receiver(p) or "Not specified"
     payer = p.get("payer") or "Customer"
 
-    check = p.get("bank_check")
-    if check == "ok":
-        verif = f"✅ <b>Verified Real by Bank</b>\n   ↳ <i>{H(p.get('bank_check_msg', ''))}</i>"
-    elif check in ("mismatch", "not_found"):
-        verif = f"🔴 <b>FRAUD ALERT / MISMATCH!</b>\n   ↳ <i>{H(p.get('bank_check_msg', ''))}</i>"
-    elif p["status"] == "verified":
-        verif = "✅ <b>Verified</b>"
+    if p["status"] == "verified":
+        verif = "✅ <b>VALID</b> — counted in your total"
     elif p["status"] == "rejected":
-        verif = "❌ <b>REJECTED / INVALID</b> (Money went to another account!)"
-    elif p.get("duplicate_of"):
-        dup = db.get_payment(p["duplicate_of"])
-        dup_by = dup["waiter_name"] if dup else "earlier"
-        verif = f"🚨 <b>DUPLICATE RECEIPT!</b> (Sent as #{p['duplicate_of']} by {H(dup_by)})"
+        verif = f"🚨 <b>FRAUD</b> — {H(verify.fraud_reason_of(p))} (not counted)"
     else:
-        verif = f"⏳ <b>Pending manual check</b> (QR: {'✓' if p.get('qr_data') else 'none'})"
+        verif = f"⏳ <b>WAITING</b> — {H(waiting_reason(p))} (not counted yet)"
+    if p.get("bank_check_msg") and p["status"] != "rejected":
+        verif += f"\n   ↳ {CHECK_ICONS.get(p.get('bank_check'), 'ℹ️')} <i>{H(p['bank_check_msg'])}</i>"
 
     lines = [
         f"🛒 <b>{H(biz_name)} · Cashier Sale #{p['id']}</b>",
@@ -314,7 +329,7 @@ def owner_payment_text(p: dict) -> str:
         f"📥 <b>Paid To:</b> {H(receiver)}",
         f"🛡️ <b>Status:</b> {verif}",
     ]
-    flags = [f for f in (p.get("flags") or "").split("; ") if f]
+    flags = _flags(p)
     if flags:
         lines.append("🚩 <b>Alerts:</b>")
         for f in flags:
@@ -326,56 +341,49 @@ def owner_payment_text(p: dict) -> str:
 
 
 def running_totals_text(business_id: int, day: str, m) -> str:
-    """Today's money received by the store, and which waiter brought in how much."""
+    """Today's Valid / Fraud / Waiting for the store, and per waiter."""
     s = db.summary(business_id=business_id, period_type="day", period_value=day)
+    valid, fraud, waiting = s["valid"], s["fraud"], s["waiting"]
     lines = [
         "📊 <b>Today so far</b>",
-        f"💰 <b>Received in your account: {m(s['verified']['total'])}</b> ({s['verified']['count']} payments)",
+        f"✅ <b>Valid: {m(valid['total'])}</b> ({valid['count']}) — counted in your total",
     ]
-    if s["pending"]["count"]:
-        lines.append(f"⏳ Waiting for check: {m(s['pending']['total'])} ({s['pending']['count']})")
-    if s["rejected"]["count"]:
-        lines.append(f"🚨 Fraud / rejected (not counted): {m(s['rejected']['total'])} ({s['rejected']['count']})")
+    if fraud["count"]:
+        lines.append(f"🚨 Fraud: {fraud['count']} · {m(fraud['total'])} — not counted")
+    if waiting["count"]:
+        lines.append(f"⏳ Waiting: {waiting['count']} · {m(waiting['total'])} — not counted yet")
     if s["by_waiter"]:
         lines.append("\n👥 <b>By waiter</b>")
         for w in s["by_waiter"]:
-            extra = []
-            if w["pending"]:
-                extra.append(f"⏳ {m(w['pending'])} waiting")
-            if w["rejected_count"]:
-                extra.append(f"🚨 {w['rejected_count']} fraud/rejected")
-            lines.append(f"• <b>{H(w['name'] or str(w['waiter_id']))}:</b> {m(w['verified'])} received"
-                         + (f" · {' · '.join(extra)}" if extra else ""))
+            parts = [f"✅ {w['valid_count']} valid · {m(w['valid_total'])}"]
+            if w["fraud_count"]:
+                parts.append(f"🚨 {w['fraud_count']} fraud · {m(w['fraud_total'])}")
+            if w["waiting_count"]:
+                parts.append(f"⏳ {w['waiting_count']} waiting")
+            lines.append(f"• <b>{H(w['name'] or str(w['waiter_id']))}:</b> " + "  ".join(parts))
     return "\n".join(lines)
+
+
+async def report_outcome(bot, pid: int) -> None:
+    """Tells the owner how a payment was sorted: a 🚨 fraud alert, or the receipt card (Valid / Waiting)."""
+    p = db.get_payment(pid)
+    if p["status"] == "rejected":
+        await alert_fraud(bot, pid)
+    else:
+        await notify_business_owners(bot, p["business_id"], owner_payment_text(p), photo_path=p.get("photo_path"))
 
 
 async def finish_checks(bot, pids: list[int], chat_id: int, msg_id: int, extras: dict, who: str,
                         business_id: int, footer: list[str] | None = None) -> None:
-    """Background task: check transactions with bank, update message, and alert business owners."""
+    """Background task: check the still-waiting entries with the bank, update the waiter's message, tell the owner."""
     footer = footer or []
-    dup_before = {pid: db.get_payment(pid)["duplicate_of"] for pid in pids}
-    results = await asyncio.gather(*(verify.check_payment(pid) for pid in pids), return_exceptions=True)
-    for pid, res in zip(pids, results):
-        p = db.get_payment(pid)
-        if p["duplicate_of"] and not dup_before[pid]:
-            dup = db.get_payment(p["duplicate_of"])
-            warning = (f"⚠️ <b>DUPLICATE</b>: code <code>{H(p['tx_ref'])}</code> was already sent as "
-                       f"#{dup['id']} by {H(dup['waiter_name'])} ({config.local_datetime(dup['created_at'])}).")
-            extras.setdefault(pid, []).append(warning)
-            await notify_business_owners(bot, business_id, f"🚨 {warning}\nNew entry #{pid} from {H(who)}.")
+    to_check = [pid for pid in pids if db.get_payment(pid)["status"] == "pending"]
+    results = await asyncio.gather(*(verify.check_payment(pid) for pid in to_check), return_exceptions=True)
+    for pid, res in zip(to_check, results):
         if isinstance(res, Exception):
             log.exception("Bank check crashed for #%s", pid, exc_info=res)
             db.update_payment(pid, bank_check="error", bank_check_msg="Bank check failed (internal error)")
-        elif res and res.status in ("mismatch", "not_found"):
-            p = db.get_payment(pid)
-            biz = db.get_business(business_id) or {}
-            receiver = _receiver(p) or "unknown"
-            await notify_business_owners(bot, business_id,
-                                         fraud_alert_text(pid, who, p["amount"], receiver, biz, [res.message]))
-
-        # Notify business owners with photo & structured receipt card
-        photo_path = p.get("photo_path")
-        await notify_business_owners(bot, business_id, owner_payment_text(p), photo_path=photo_path)
+        await report_outcome(bot, pid)
 
     try:
         await bot.edit_message_text(batch_text(pids, extras, False, footer), chat_id=chat_id, message_id=msg_id,
@@ -470,18 +478,15 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # Money only counts when it went to the owner's saved account. A receipt that shows another
     # receiver is rejected as fraud straight away (the owner can still overrule it in the dashboard).
-    receiver_mismatch = banks.receiver_ok(r, accounts=accounts, names=names) is False
-
-    flags = banks.offline_flags(r, accounts=accounts, names=names)
-    flags += info.get("tamper_flags", [])
-    if receiver_mismatch:
+    tamper_flags = info.get("tamper_flags", [])
+    flags = banks.offline_flags(r, accounts=accounts, names=names) + tamper_flags
+    if banks.receiver_ok(r, accounts=accounts, names=names) is False:
         flags.insert(0, FRAUD_FLAG)
 
     photo_rel = str(path.relative_to(config.PHOTOS_DIR))
     pid = db.add_payment(
         business_id=biz_id,
-        waiter_id=u.id, day=day, kind="photo",
-        status="rejected" if receiver_mismatch else "pending",
+        waiter_id=u.id, day=day, kind="photo", status="pending",
         photo_path=photo_rel,
         photo_file_id=tg_file.file_id,
         qr_data="\n".join(info["qr_data"]) or None,
@@ -494,33 +499,44 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     extra = ["📷 QR code read ✓" if info["qr_data"] else "📷 No QR code found in the photo"]
     extra += [f"ℹ️ {H(n)}" for n in info["notes"]]
-    extra.append(await check_duplicate(ctx.bot, pid, r.ref, u.full_name, biz_id, r.url))
-    if receiver_mismatch:
-        db.update_payment(pid, reviewed_at=config.now_utc().isoformat())
-        extra.append(
-            f"🚨 <b>NOT ACCEPTED:</b> this money went to <b>{H(banks.receiver_label(r))}</b>, "
-            f"not to {H(biz['name'])}'s account. The owner has been alerted."
-        )
-        await notify_business_owners(
-            ctx.bot, biz_id,
-            fraud_alert_text(pid, u.full_name, r.amount, banks.receiver_label(r), biz, flags[1:]),
-            photo_path=photo_rel
-        )
-        sent = await msg.reply_html(entry_text(db.get_payment(pid), extra, False))
-        db.update_payment(pid, chat_id=sent.chat_id, reply_msg_id=sent.message_id)
-        return
-    await alert_flags(ctx.bot, pid, flags, u.full_name, biz_id)
+    await _submit(ctx, msg, [pid], {pid: extra}, u.full_name, biz_id, tamper=bool(tamper_flags))
 
-    checking = config.BANK_CHECK and bool(r.ref or r.url)
-    sent = await msg.reply_html(entry_text(db.get_payment(pid), extra, checking))
-    db.update_payment(pid, chat_id=sent.chat_id, reply_msg_id=sent.message_id)
-    if r.amount is None:
-        ctx.user_data["awaiting_amount"] = pid
-    if checking:
-        start_checks(ctx, [pid], sent, {pid: extra}, u.full_name, biz_id)
+
+async def _submit(ctx: ContextTypes.DEFAULT_TYPE, msg, pids: list[int], extras: dict, who: str, biz_id: int,
+                  footer: list[str] | None = None, tamper: bool = False, title: str = "Saved",
+                  alert: bool = True) -> None:
+    """Sorts freshly saved / updated entries: FRAUD at once when the receipt itself proves it (other receiver,
+    used before, edited screenshot, fake link), else the bank check decides VALID or WAITING.
+    Replies to the waiter and tells the owner."""
+    footer = footer or []
+    to_check = []
+    for pid in pids:
+        if verify.classify_offline(pid, tamper=tamper):
+            await alert_fraud(ctx.bot, pid)
+            continue
+        p = db.get_payment(pid)
+        if p["status"] != "pending":
+            continue  # an owner corrected an already reviewed entry: nothing to decide
+        if alert:
+            await alert_flags(ctx.bot, pid, _flags(p), who, biz_id)
+        if config.BANK_CHECK and (p["tx_ref"] or p.get("receipt_url")):
+            to_check.append(pid)
+        else:
+            await report_outcome(ctx.bot, pid)  # WAITING: nothing the bank can be asked about
+
+    if len(pids) == 1 and not footer:
+        text = entry_text(db.get_payment(pids[0]), extras.get(pids[0], []), bool(to_check), title=title)
     else:
-        photo_rel = db.get_payment(pid).get("photo_path")
-        await notify_business_owners(ctx.bot, biz_id, owner_payment_text(db.get_payment(pid)), photo_path=photo_rel)
+        text = batch_text(pids, extras, bool(to_check), footer)
+    sent = await msg.reply_html(text)
+    if len(pids) == 1:
+        p = db.get_payment(pids[0])
+        db.update_payment(pids[0], chat_id=sent.chat_id, reply_msg_id=sent.message_id)
+        if p["status"] == "pending" and p["amount"] is None:
+            ctx.user_data["awaiting_amount"] = pids[0]
+    if to_check:
+        # The message lists every entry; only the waiting ones are looked up at the bank.
+        start_checks(ctx, pids, sent, extras, who, biz_id, footer)
 
 
 async def _update_entry(update: Update, ctx: ContextTypes.DEFAULT_TYPE, target: dict,
@@ -548,16 +564,8 @@ async def _update_entry(update: Update, ctx: ContextTypes.DEFAULT_TYPE, target: 
     changes.update(bank_check=None, bank_check_msg=None)
     db.update_payment(pid, **changes)
     ctx.user_data.pop("awaiting_amount", None)
-    p = db.get_payment(pid)
-    extra = [await check_duplicate(ctx.bot, pid, p["tx_ref"], u.full_name, biz_id)] if ref else []
-    checking = config.BANK_CHECK and bool(p["tx_ref"] or p.get("receipt_url")) and p["status"] == "pending"
-    sent = await msg.reply_html(entry_text(p, extra, checking, title="Updated"))
-    db.update_payment(pid, chat_id=sent.chat_id, reply_msg_id=sent.message_id)
-    if checking:
-        start_checks(ctx, [pid], sent, {pid: extra}, u.full_name, biz_id)
-    else:
-        photo_rel = p.get("photo_path")
-        await notify_business_owners(ctx.bot, biz_id, owner_payment_text(p), photo_path=photo_rel)
+    # Same rules as a new receipt: a code used before is fraud, otherwise the bank decides.
+    await _submit(ctx, msg, [pid], {}, u.full_name, biz_id, title="Updated", alert=False)
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -614,43 +622,22 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if not r.bank:
             r.bank = banks.guess_bank_from_ref(r.ref)
 
-        # A receiver mismatch is flagged (offline_flags adds it) and left pending for the owner + bank check.
-        receiver_mismatch = banks.receiver_ok(r, accounts=accounts, names=names) is False
+        # Same rules as a photo: another receiver, a code used before or a fake link is fraud at once.
         flags = banks.offline_flags(r, accounts=accounts, names=names)
+        if banks.receiver_ok(r, accounts=accounts, names=names) is False:
+            flags.insert(0, FRAUD_FLAG)
 
         pid = db.add_payment(
             business_id=biz_id, waiter_id=u.id, kind="text", raw_text=raw,
             tx_ref=r.ref, amount=r.amount, status="pending",
         )
         verify.save_receipt_fields(pid, r, flags)
-
-        extras[pid] = [await check_duplicate(ctx.bot, pid, r.ref, u.full_name, biz_id)]
-        if receiver_mismatch:
-            extras[pid].append(f"⚠️ <b>Flagged for owner review:</b> receiver {H(banks.receiver_label(r))} "
-                               f"does not match the store account.")
-            await notify_business_owners(
-                ctx.bot, biz_id,
-                f"🚨 <b>RECEIVER MISMATCH — CHECK PAYMENT #{pid}</b>\n"
-                f"👤 Cashier: {H(u.full_name)} · 💰 Amount: {config.money(r.amount, biz.get('currency'))}\n"
-                f"📥 Receiver: {H(banks.receiver_label(r))} (not your registered account?)\n"
-                f"Held as pending for your review.\n" +
-                "".join(f"• {H(f)}\n" for f in flags)
-            )
-        else:
-            await alert_flags(ctx.bot, pid, flags, u.full_name, biz_id)
         pids.append(pid)
 
     if not pids and footer:
         await msg.reply_html("\n".join(footer))
         return
-
-    checking = config.BANK_CHECK
-    sent = await msg.reply_html(batch_text(pids, extras, checking, footer))
-    if len(pids) == 1:
-        db.update_payment(pids[0], chat_id=sent.chat_id, reply_msg_id=sent.message_id)
-        if db.get_payment(pids[0])["amount"] is None:
-            ctx.user_data["awaiting_amount"] = pids[0]
-    start_checks(ctx, pids, sent, extras, u.full_name, biz_id, footer)
+    await _submit(ctx, msg, pids, extras, u.full_name, biz_id, footer=footer)
 
 
 async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -667,16 +654,20 @@ async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not rows:
         await update.effective_message.reply_text(f"No entries from you today yet for {biz['name']}.")
         return
-    counted = [r for r in rows if not db.is_excluded(r)]
-    total = sum(r["amount"] or 0 for r in counted)
+    s = db.summary(rows=rows, business_id=biz_id, period_type="day", period_value=day)
     lines = [f"📋 <b>Your entries — {H(biz['name'])} ({day})</b>"]
     for r in rows[-40:]:
-        flag = {"verified": "✅", "rejected": "❌"}.get(r["status"], "⏳")
-        if r["duplicate_of"] or db.has_problem(r):
-            flag = "⚠️"
-        lines.append(f"{flag} #{r['id']} {config.local_time(r['created_at'])} "
-                     f"<code>{H(r['tx_ref'] or '—')}</code> {config.money(r['amount'], curr)}")
-    lines.append(f"\nTotal: <b>{config.money(total, curr)}</b> ({len(counted)} entries)")
+        flag = {"verified": "✅", "rejected": "🚨"}.get(r["status"], "⏳")
+        line = (f"{flag} #{r['id']} {config.local_time(r['created_at'])} "
+                f"<code>{H(r['tx_ref'] or '—')}</code> {config.money(r['amount'], curr)}")
+        if r["status"] == "rejected":
+            line += f" — {H(verify.fraud_reason_of(r))}"
+        lines.append(line)
+    lines.append(f"\n✅ Valid: <b>{config.money(s['valid']['total'], curr)}</b> ({s['valid']['count']})")
+    if s["fraud"]["count"]:
+        lines.append(f"🚨 Not accepted: {s['fraud']['count']}")
+    if s["waiting"]["count"]:
+        lines.append(f"⏳ Waiting: {s['waiting']['count']}")
     await update.effective_message.reply_html("\n".join(lines))
 
 
@@ -872,7 +863,7 @@ async def cmd_mybusiness(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         f"👥 Waiters: <b>{len(waiters)}</b> (see /waiters)\n\n"
         f"🏦 <b>Payment accounts:</b> <code>{H(biz['accounts'] or 'not set – use /setcbe and /settelebirr')}</code>\n"
         f"👤 <b>Account holder name:</b> <code>{H(biz['names'] or 'not set – use /setnames')}</code>\n\n"
-        "Receipts paid to any other account are flagged for you."
+        "Receipts paid to any other account are rejected as fraud and you get an alert."
     )
     await update.effective_message.reply_html(text)
 
@@ -907,7 +898,7 @@ async def cmd_setcbe(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"✅ <b>CBE Account Set!</b>\n\n"
         f"• Store: <b>{H(biz['name'])}</b>\n"
         f"• CBE Account: <code>{acc}</code>\n\n"
-        f"Automatic CBE bank confirmation is now active! CBE receipts paid to another account will be flagged for you."
+        f"Automatic CBE bank confirmation is now active! CBE receipts paid to another account will be rejected as fraud."
     )
 
 
@@ -937,7 +928,7 @@ async def cmd_settelebirr(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         f"✅ <b>telebirr Account Set!</b>\n\n"
         f"• Store: <b>{H(biz['name'])}</b>\n"
         f"• telebirr: <code>{acc}</code>\n\n"
-        f"telebirr payments to other numbers will be flagged for you."
+        f"telebirr payments to other numbers will be rejected as fraud."
     )
 
 
@@ -959,7 +950,7 @@ async def cmd_setnames(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db.update_business(biz["id"], names=new_names)
     await update.effective_message.reply_html(
         f"✅ Account holder names updated for <b>{H(biz['name'])}</b>:\n<code>{H(new_names)}</code>\n\n"
-        "Receipts with a different receiver name will be flagged for you."
+        "Receipts with a different receiver name will be rejected as fraud."
     )
 
 
