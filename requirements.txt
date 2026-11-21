@@ -1,4 +1,4 @@
-python-telegram-bot[job-queue]>=21.6,<23
+python-telegram-bot[job-queue,rate-limiter]>=21.6,<23
 aiohttp>=3.13
 opencv-python-headless>=4.10
 numpy>=1.26

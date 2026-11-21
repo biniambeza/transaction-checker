@@ -31,9 +31,17 @@ if not OWNER_IDS or OWNER_IDS == {111111111}:
     raise SystemExit("Set OWNER_IDS in .env to your Telegram user id (a number). Get it from @userinfobot.")
 
 JOIN_CODE = os.getenv("JOIN_CODE", "").strip()           # waiters send /join <code>
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")  # public https URL of the dashboard
+ON_RENDER = bool(os.getenv("RENDER"))                     # Render sets RENDER=true on its servers
+# Public https URL of the dashboard. On Render it's the service's own fixed address.
+WEBAPP_URL = (os.getenv("WEBAPP_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+WEB_PORT = int(os.getenv("WEB_PORT", "").strip() or os.getenv("PORT", "").strip() or "8080")  # Render gives PORT
+# Telegram chat (a private channel) where the database is backed up. Needed on hosts whose disk is
+# wiped on restart, like Render's free plan. See DEPLOY_RENDER.md.
+BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "").strip()
+BACKUP_EVERY_SECONDS = int(os.getenv("BACKUP_EVERY_SECONDS", "120"))
+# Receipt pages the hidden browser may open at once (each uses memory; Render free has 512 MB).
+BROWSER_PAGES = int(os.getenv("BROWSER_PAGES", "").strip() or ("1" if ON_RENDER else "3"))
 TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", os.getenv("HTTPS_PROXY", "")).strip()
 
 _tz_name = os.getenv("TIMEZONE", "UTC").strip() or "UTC"

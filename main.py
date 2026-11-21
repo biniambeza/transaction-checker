@@ -1,12 +1,15 @@
 """Starts the Telegram bot (long polling) and the dashboard web server together."""
 import asyncio
 import logging
+import os
+import signal
 
 from telegram import Update
 
+import cloud_backup
 import config
 import db
-from bot import build_application, setup_bot
+from bot import build_application, setup_bot, setup_owner_chat
 import tunnel
 from web import start_web
 
@@ -15,10 +18,48 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("main")
 
 
+async def refresh_owner_menus(app) -> None:
+    """Re-point every business owner's chat menu button at the current dashboard URL.
+
+    The trycloudflare URL changes on every restart, so per-chat menu buttons set
+    earlier would otherwise keep pointing at a dead tunnel. setup_bot already covers
+    config.OWNER_IDS; this covers business owners stored in the db.
+    """
+    try:
+        rows = db._query("SELECT DISTINCT tg_id FROM business_owners")
+    except Exception as e:
+        log.warning("Could not load business owners to refresh menus: %s", e)
+        return
+    ids = [r["tg_id"] for r in rows if r.get("tg_id") and r["tg_id"] not in config.OWNER_IDS]
+    for tg_id in ids:
+        try:
+            await setup_owner_chat(app.bot, tg_id)
+        except Exception as e:
+            log.info("Menu refresh for owner %s failed: %s", tg_id, e)
+        await asyncio.sleep(0.1)  # 2 API calls each; stay well under Telegram's ~30 req/s
+    if ids:
+        log.info("Refreshed dashboard menu for %d business owner(s).", len(ids))
+
+
+async def restore_database(app) -> None:
+    """On hosts with a temporary disk (Render free), bring the database back from the backup channel."""
+    for attempt in range(1, 6):
+        try:
+            await cloud_backup.restore(app.bot)
+            return
+        except cloud_backup.RestoreError:
+            raise
+        except Exception as e:  # network trouble: try again rather than start with an empty database
+            if attempt == 5:
+                raise cloud_backup.RestoreError(f"Could not download the database backup: {e}") from e
+            log.warning("Downloading the database backup failed (attempt %d/5: %s). Retrying...", attempt, e)
+            await asyncio.sleep(5)
+
+
 async def main() -> None:
-    db.init()
     tunnel_proc = None
     runner = None
+    backup_task = None
     app = build_application()
 
     # Retry initializing bot connection in case of network hiccups
@@ -32,6 +73,18 @@ async def main() -> None:
             log.warning("Connecting to Telegram timed out (attempt %d/5: %s). Retrying in 4s...", attempt, e)
             await asyncio.sleep(4)
 
+    if cloud_backup.enabled():
+        await restore_database(app)
+    elif config.ON_RENDER:
+        log.warning("BACKUP_CHAT_ID is not set: on Render's free plan the database is LOST on every restart. "
+                    "See DEPLOY_RENDER.md.")
+    db.init()
+
+    # Render (and Linux in general) stops the bot with SIGTERM: shut down cleanly so the last backup is made.
+    stop = asyncio.Event()
+    if os.name != "nt":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+
     try:
         runner = await start_web(app.bot)
         if not config.WEBAPP_URL:
@@ -41,9 +94,11 @@ async def main() -> None:
                 log.info("Dashboard URL: %s", config.WEBAPP_URL)
 
         # Retry bot setup commands
+        setup_ok = False
         for attempt in range(1, 5):
             try:
                 await setup_bot(app)
+                setup_ok = True
                 break
             except Exception as e:
                 if attempt == 4:
@@ -53,14 +108,29 @@ async def main() -> None:
 
         await app.start()
         await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+        # Refresh owners' menu buttons in the background (keep a reference so it isn't GC'd).
+        menu_task = asyncio.create_task(refresh_owner_menus(app)) if setup_ok else None
+        if cloud_backup.enabled():
+            backup_task = asyncio.create_task(cloud_backup.run(app.bot))
         me = await app.bot.get_me()
         log.info("Bot @%s is running. Owners: %s. Press Ctrl+C to stop.", me.username, sorted(config.OWNER_IDS))
         try:
-            await asyncio.Event().wait()
+            await stop.wait()
+            log.info("Stop signal received - shutting down.")
         finally:
+            if menu_task and not menu_task.done():
+                menu_task.cancel()
             await app.updater.stop()
             await app.stop()
     finally:
+        if backup_task:
+            backup_task.cancel()
+        if cloud_backup.enabled() and db._conn is not None:
+            try:
+                if await cloud_backup.backup(app.bot):
+                    log.info("Final database backup saved to Telegram.")
+            except Exception as e:  # noqa: BLE001
+                log.warning("Final database backup failed: %s", e)
         await app.shutdown()
         if runner:
             await runner.cleanup()
@@ -78,6 +148,8 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+    except cloud_backup.RestoreError as e:
+        raise SystemExit(f"Not starting, to protect your data: {e}")
     except InvalidToken:
         raise SystemExit("Telegram rejected BOT_TOKEN. Copy the token again from @BotFather into .env.")
     except NetworkError as e:

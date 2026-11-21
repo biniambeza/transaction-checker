@@ -13,7 +13,7 @@ import html as htmlmod
 import io
 import logging
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlparse
 
@@ -151,6 +151,27 @@ class BankCheck:
     status: str        # ok | mismatch | not_found | error | unsupported
     message: str
     receipt: Receipt | None = None
+    warnings: list[str] = field(default_factory=list)  # needs an owner's eye, but not a reason to reject
+
+
+class BankUnavailable(Exception):
+    """The bank site gave no clear answer (down, blocked, rate-limited, odd page) — not the same as 'not found'."""
+
+
+# Wording a bank uses when it clearly says the transaction doesn't exist.
+NOT_FOUND_RE = re.compile(r"not\s*found|does\s*not\s*exist|doesn't\s*exist|no\s+(?:such\s+)?(?:record|transaction|receipt)s?"
+                          r"(?:\s+(?:was\s+)?found)?|invalid\s+(?:transaction|reference|receipt|id|request)|"
+                          r"not\s+correct|incorrect\s+(?:transaction|reference|id)", re.I)
+
+
+def _unavailable_reason(status: int) -> str:
+    if status == 403:
+        return "HTTP 403 — blocked from this network (bank sites often block non-Ethiopian IPs)"
+    if status == 429:
+        return "HTTP 429 — too many requests"
+    if status >= 500:
+        return f"HTTP {status} — bank site is down"
+    return f"HTTP {status} — unexpected answer"
 
 
 # ------------------------------------------------------------------ recognising receipts
@@ -223,10 +244,42 @@ def from_url(url: str) -> Receipt | None:
     return r
 
 
+TB_REF_RE = re.compile(r"(?:Trans)?action\s*(?:Number|No\.?|ID)\s*[:#]?\s*(?P<ref>[A-Z]{2,3}[A-Z0-9]{7,8})\b", re.I)
+TB_AMOUNT_RE = re.compile(r"-?\s?(?P<amount>" + NUM + r")\s*\(?\s*ETB\s*\)?", re.I)
+TB_TO_RE = re.compile(r"\bTo\s*:\s*(?P<receiver>[A-Za-z][A-Za-z .'-]{1,60}?)\s*(?:\((?P<racct>[\d*]{4,})\))?\s*$", re.I | re.M)
+TB_TIME_RE = re.compile(r"(?:Transaction\s*)?Time\s*:?\s*(?P<time>\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)", re.I)
+
+
+def parse_telebirr_screen(text: str) -> Receipt | None:
+    """telebirr app 'Transfer Money' success screen: '-71.00 (ETB)', 'To: NAME', 'Transaction Number XX…'."""
+    text = re.sub(r"(\d)\s*[.,]\s*(\d{2})\b", r"\1.\2", text or "")  # OCR: '71 . 00' -> '71.00'
+    ref = TB_REF_RE.search(text)
+    if not ref:
+        return None
+    r = Receipt(bank="telebirr", ref=ref.group("ref").upper())
+    # the amount is the big '-71.00 (ETB)' line, before any fee/charge lines
+    for m in TB_AMOUNT_RE.finditer(text):
+        before = text[max(0, m.start() - 30):m.start()]
+        if not re.search(r"fee|charge|vat|balance|commission", before, re.I):
+            r.amount = _to_amount(m.group("amount"))
+            break
+    to = TB_TO_RE.search(text)
+    if to:
+        r.receiver = to.group("receiver").strip(" .") or None
+        r.receiver_account = to.group("racct")
+    t = TB_TIME_RE.search(text)
+    if t:
+        r.time = parse_time(t.group("time").replace("/", "-"))
+    return r
+
+
 def parse_text(text: str) -> Receipt:
     """Bank/wallet receipt text (OCR of a screenshot or a forwarded SMS) -> Receipt."""
     flat = re.sub(r"\s+", " ", text or "").strip()
     r = Receipt(bank=detect_bank(flat))
+    screen = parse_telebirr_screen(text or "")
+    if screen and screen.amount is not None:
+        return screen
     for bank, rx in TEXT_PATTERNS:
         m = rx.search(flat)
         if not m:
@@ -270,6 +323,11 @@ def name_matches(name: str | None, names: list[str] | None = None) -> bool | Non
     if not name_list or not name:
         return None
     words = set(re.findall(r"[a-z]+", name.lower()))
+    if len(words) == 1:
+        # Only a first name on the receipt (common on telebirr). A match can't prove the money is
+        # ours (leave it to the bank check); a name that is none of the owner's names is a mismatch.
+        mine_words = {w for n in name_list for w in re.findall(r"[a-z]+", n.lower())}
+        return None if words & mine_words else False
     for mine in name_list:
         my_words = set(re.findall(r"[a-z]+", mine.lower()))
         if my_words and len(words & my_words) >= min(2, len(my_words)):
@@ -291,6 +349,9 @@ def receiver_ok(r: Receipt, accounts: list[str] | None = None, names: list[str] 
     if nm is True:
         return True
     return None
+
+
+FRAUD_FLAG = "FRAUD: paid to a different account, not the store's"
 
 
 def receiver_label(r: Receipt) -> str:
@@ -361,16 +422,33 @@ def parse_cbe_pdf(text: str, ref: str) -> Receipt:
 
 
 async def _check_cbe(r: Receipt, cbe_accounts: list[str] | None = None) -> Receipt | None:
+    """The bank's receipt, None if CBE clearly says it doesn't exist (for every account tried),
+    BankUnavailable if any attempt got no clear answer."""
     cbe_accs = cbe_accounts if cbe_accounts is not None else config.CBE_ACCOUNTS
     suffixes = [r.suffix] if r.suffix else []
     suffixes += [acc[-8:] for acc in cbe_accs if len(acc) >= 8]
+    unclear = None   # why an attempt gave no definite answer
     for suffix in dict.fromkeys(suffixes):
         url = f"https://apps.cbe.com.et:100/?id={r.ref}{suffix}"
-        status, body = await _get(url, insecure_fallback=True)
+        try:
+            status, body = await _get(url, insecure_fallback=True)
+        except asyncio.TimeoutError:
+            unclear = "no answer (timeout)"
+            continue
+        except aiohttp.ClientError as e:
+            log.warning("CBE check failed for %s: %r", r.ref, e)
+            unclear = f"could not connect ({e.__class__.__name__})"
+            continue
         if status == 200 and body.startswith(b"%PDF"):
             found = parse_cbe_pdf(_pdf_text(body), r.ref)
             found.url = url
             return found
+        if status == 404 or (status == 200 and NOT_FOUND_RE.search(body[:20000].decode("utf-8", "ignore"))):
+            continue     # CBE says: no such transaction for this account
+        unclear = _unavailable_reason(status) if status != 200 else "unexpected page instead of the receipt PDF"
+        log.warning("CBE check for %s%s: %s", r.ref, suffix, unclear)
+    if unclear:
+        raise BankUnavailable(unclear)
     return None
 
 
@@ -407,14 +485,23 @@ def parse_telebirr_html(page: str, ref: str) -> Receipt | None:
 
 
 async def _check_telebirr(r: Receipt) -> Receipt | None:
+    """The bank's receipt, None if telebirr clearly says it doesn't exist, BankUnavailable otherwise."""
     url = f"https://transactioninfo.ethiotelecom.et/receipt/{r.ref}"
     status, body = await _get(url)
-    if status != 200:
+    if status not in (200, 404):
+        log.warning("telebirr check for %s: HTTP %s", r.ref, status)
+        raise BankUnavailable(_unavailable_reason(status))
+    page = body.decode("utf-8", "ignore")
+    if status == 200:
+        found = parse_telebirr_html(page, r.ref)
+        if found:
+            found.url = url
+            return found
+    if status == 404 or NOT_FOUND_RE.search(page):
         return None
-    found = parse_telebirr_html(body.decode("utf-8", "ignore"), r.ref)
-    if found:
-        found.url = url
-    return found
+    # 200 but neither a receipt nor a clear "not found": maintenance page, captcha, changed layout...
+    log.warning("telebirr check for %s: unreadable page (%d bytes)", r.ref, len(body))
+    raise BankUnavailable("unexpected page instead of the receipt")
 
 
 # ------------------------------------------------------------------ receipt links opened in a browser
@@ -502,15 +589,18 @@ def _compare(bank: str, found: Receipt, claimed: float | None, expected_ref: str
         problems.append(f"bank amount {m(found.amount)} ≠ claimed {m(claimed)}")
     if receiver_ok(found, accounts, names) is False:
         problems.append(f"paid to {receiver_label(found)}, not the business account")
+    warnings = []    # a genuine receipt submitted late is not fraud — the owner decides
     if found.time and config.now_utc() - found.time > timedelta(hours=config.MAX_RECEIPT_AGE_HOURS):
-        problems.append(f"payment date {found.time:%Y-%m-%d %H:%M} is old")
+        warnings.append(f"Old receipt: dated {found.time.astimezone(config.TZ):%Y-%m-%d %H:%M}")
     if problems:
-        return BankCheck("mismatch", f"{bank}: " + "; ".join(problems), found)
+        return BankCheck("mismatch", f"{bank}: " + "; ".join(problems), found, warnings)
     msg = f"{bank} confirmed"
     msg += f": {m(found.amount)}" if found.amount is not None else " (amount not readable)"
     if found.receiver:
         msg += f" to {found.receiver}"
-    return BankCheck("ok", msg, found)
+    if warnings:
+        msg += " — " + "; ".join(warnings)
+    return BankCheck("ok", msg, found, warnings)
 
 
 async def check_online(r: Receipt, claimed: float | None, accounts: list[str] | None = None,
@@ -556,6 +646,9 @@ async def check_online(r: Receipt, claimed: float | None, accounts: list[str] | 
         return BankCheck("unsupported", f"{bank or 'This bank'}: no automatic check — owner checks manually")
     try:
         found = await checker_func(r)
+    except BankUnavailable as e:
+        return BankCheck("error", f"{bank}: no clear answer from the bank site ({e}) — "
+                                  "this is NOT a 'not found'; check again later")
     except asyncio.TimeoutError:
         return BankCheck("error", f"{bank}: bank site did not answer (try again later)")
     except aiohttp.ClientError as e:

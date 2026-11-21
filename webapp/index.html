@@ -3,1237 +3,957 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Transaction Platform Dashboard</title>
+<title>Transaction Checker</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
+  /* Colours follow the user's Telegram theme; the fallbacks are used in a normal browser. */
   :root {
     --bg: var(--tg-theme-bg-color, #ffffff);
-    --bg2: var(--tg-theme-secondary-bg-color, #f4f5f7);
-    --text: var(--tg-theme-text-color, #111111);
+    --bg2: var(--tg-theme-secondary-bg-color, #f2f3f7);
+    --text: var(--tg-theme-text-color, #14161a);
     --hint: var(--tg-theme-hint-color, #8a8f98);
     --link: var(--tg-theme-link-color, #2481cc);
-    --btn: var(--tg-theme-button-color, #2481cc);
-    --btn-text: var(--tg-theme-button-text-color, #ffffff);
-    --ok: #2e9e5b; --bad: #d64545; --warn: #d9911a;
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --line: color-mix(in srgb, var(--hint) 18%, transparent);
+    --ok: #1f9d55; --bad: #e0483e; --warn: #e08a00;
+    --ok-soft: color-mix(in srgb, var(--ok) 13%, var(--bg));
+    --bad-soft: color-mix(in srgb, var(--bad) 12%, var(--bg));
+    --warn-soft: color-mix(in srgb, var(--warn) 14%, var(--bg));
+    --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--bg));
+    --radius: 16px;
+    --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 14px rgba(0,0,0,.04);
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg2); color: var(--text);
-         font: 14.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  main { max-width: 840px; margin: 0 auto; padding: 10px 12px 60px; }
-  
-  /* Top Bar */
-  .header-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap; }
-  .header-biz { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 200px; }
-  .header-biz h1 { margin: 0; font-size: 18px; font-weight: 700; }
-  .badge-role { font-size: 11px; padding: 3px 8px; border-radius: 6px; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; }
-  .role-superadmin { background: #6c5ce7; color: #fff; }
-  .role-owner { background: var(--btn); color: #fff; }
-  .role-waiter { background: #00b894; color: #fff; }
-  .role-guest { background: var(--hint); color: #fff; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-tg]) { --bg: #1c1f24; --bg2: #121418; --text: #eef0f3; --hint: #8d939c; }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg2); color: var(--text); }
+  body { font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 14px 16px calc(96px + env(safe-area-inset-bottom)); }
+  .hidden { display: none !important; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
-  /* Navigation Tabs */
-  .main-nav { display: flex; background: var(--bg); border-radius: 12px; padding: 4px; gap: 4px; margin-bottom: 14px;
-              box-shadow: 0 1px 3px rgba(0,0,0,0.05); overflow-x: auto; }
-  .nav-btn { flex: 1; padding: 8px 12px; border: 0; background: transparent; color: var(--hint);
-             font-weight: 600; font-size: 13px; border-radius: 9px; cursor: pointer; white-space: nowrap; text-align: center; }
-  .nav-btn.active { background: var(--btn); color: var(--btn-text); }
+  /* ---------- header ---------- */
+  .top { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .logo { width: 42px; height: 42px; border-radius: 13px; flex: none; display: grid; place-items: center;
+          background: var(--accent); color: var(--accent-text); font-weight: 800; font-size: 17px; }
+  .top-text { flex: 1; min-width: 0; }
+  .top h1 { margin: 0; font-size: 19px; font-weight: 750; letter-spacing: -.01em;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .role { font-size: 12.5px; color: var(--hint); }
+  .icon-btn { width: 40px; height: 40px; border-radius: 12px; border: 0; background: var(--bg); color: var(--text);
+              font-size: 18px; cursor: pointer; box-shadow: var(--shadow); flex: none; }
+  .icon-btn:active { transform: scale(.94); }
+  .icon-btn.spin { animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Forms & Inputs */
-  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
-  select, input, button { font: inherit; color: var(--text); }
-  select, input { background: var(--bg); border: 1px solid color-mix(in srgb, var(--hint) 35%, transparent);
-                  border-radius: 10px; padding: 9px 12px; min-width: 0; }
-  select { flex: 1; min-width: 130px; }
-  button { border: 0; border-radius: 10px; padding: 9px 14px; background: var(--btn); color: var(--btn-text);
-           cursor: pointer; white-space: nowrap; font-weight: 600; font-size: 13.5px; }
-  button.ghost { background: var(--bg); color: var(--link); border: 1px solid color-mix(in srgb, var(--hint) 30%, transparent); }
-  button.small { padding: 5px 9px; font-size: 12px; border-radius: 8px; }
-  button.ok { background: var(--ok); color: #fff; }
-  button.bad { background: var(--bad); color: #fff; }
-  button.warn { background: var(--warn); color: #fff; }
-  
-  .card { background: var(--bg); border-radius: 14px; padding: 14px; margin-bottom: 12px;
-          box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); margin: 0 0 10px; font-weight: 600; }
-  
-  /* Form Groups */
-  .form-group { margin-bottom: 12px; }
-  .form-group label { display: block; font-size: 12px; font-weight: 600; color: var(--hint); margin-bottom: 4px; text-transform: uppercase; }
-  .form-group input, .form-group select { width: 100%; }
-  .form-help { font-size: 11.5px; color: var(--hint); margin-top: 3px; }
+  /* ---------- bottom navigation ---------- */
+  .tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--bg);
+            border-top: 1px solid var(--line); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
+  .tabbar-inner { max-width: 720px; margin: 0 auto; display: flex; }
+  .tab { flex: 1; border: 0; background: none; color: var(--hint); cursor: pointer; padding: 6px 4px;
+         display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11.5px; font-weight: 600; }
+  .tab .ic { font-size: 21px; line-height: 1; filter: grayscale(1); opacity: .7; }
+  .tab.active { color: var(--accent); }
+  .tab.active .ic { filter: none; opacity: 1; }
 
-  .notice-box { background: color-mix(in srgb, var(--link) 10%, var(--bg)); border-left: 4px solid var(--link);
-                border-radius: 8px; padding: 10px 12px; font-size: 12.5px; margin-bottom: 12px; line-height: 1.45; }
-  .notice-box.warn { background: color-mix(in srgb, var(--warn) 10%, var(--bg)); border-left-color: var(--warn); }
-  .notice-box.ok { background: color-mix(in srgb, var(--ok) 10%, var(--bg)); border-left-color: var(--ok); }
+  /* ---------- cards & sections ---------- */
+  .card { background: var(--bg); border-radius: var(--radius); padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); }
+  .card-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .card-title h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .sub { color: var(--hint); font-size: 13px; }
+  .section-label { font-size: 12.5px; font-weight: 700; color: var(--hint); text-transform: uppercase;
+                   letter-spacing: .05em; margin: 22px 4px 8px; }
 
-  /* Period Tabs */
-  .period-tabs { display: flex; background: var(--bg2); padding: 3px; border-radius: 10px; gap: 4px; margin-bottom: 10px; }
-  .period-tab { flex: 1; text-align: center; padding: 6px 10px; font-size: 13px; font-weight: 600; border-radius: 8px;
-                border: 0; background: transparent; color: var(--hint); cursor: pointer; }
-  .period-tab.active { background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+  /* ---------- buttons & inputs ---------- */
+  button { font: inherit; }
+  .btn { border: 0; border-radius: 12px; padding: 11px 16px; font-weight: 650; font-size: 14.5px; cursor: pointer;
+         background: var(--accent); color: var(--accent-text); display: inline-flex; align-items: center;
+         justify-content: center; gap: 6px; white-space: nowrap; }
+  .btn:active { transform: scale(.98); }
+  .btn:disabled { opacity: .55; }
+  .btn.block { width: 100%; padding: 13px; }
+  .btn.soft { background: var(--accent-soft); color: var(--accent); }
+  .btn.plain { background: var(--bg2); color: var(--text); }
+  .btn.ok { background: var(--ok); color: #fff; }
+  .btn.bad { background: var(--bad-soft); color: var(--bad); }
+  .btn.sm { padding: 7px 12px; font-size: 13px; border-radius: 10px; }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-row .btn { flex: 1; }
 
-  /* KPIs */
-  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-  .stat { background: var(--bg2); border-radius: 10px; padding: 9px 12px; }
-  .stat .v { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .stat .l { font-size: 11.5px; color: var(--hint); margin-top: 1px; }
-  .stat.big { grid-column: 1 / -1; } .stat.big .v { font-size: 25px; }
-  .row { display: flex; gap: 8px; align-items: center; }
-  .row input { flex: 1; }
-  .diff { margin-top: 8px; font-weight: 600; font-size: 13px; }
-  .diff.ok { color: var(--ok); } .diff.bad { color: var(--bad); }
+  input, select { font: inherit; color: var(--text); background: var(--bg2); border: 1.5px solid transparent;
+                  border-radius: 12px; padding: 12px 14px; width: 100%; min-width: 0; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); background: var(--bg); }
+  select { appearance: none; padding-right: 34px; cursor: pointer;
+           background-image: linear-gradient(45deg, transparent 50%, var(--hint) 50%), linear-gradient(135deg, var(--hint) 50%, transparent 50%);
+           background-position: calc(100% - 18px) 52%, calc(100% - 13px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 13.5px; font-weight: 650; margin-bottom: 6px; }
+  .field .help { font-size: 12.5px; color: var(--hint); margin-top: 5px; }
+  .opt { color: var(--hint); font-weight: 500; }
 
-  /* Tables */
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13.5px; }
-  td, th { padding: 8px 6px; text-align: left; border-bottom: 1px solid var(--bg2); }
-  th { font-size: 12px; color: var(--hint); font-weight: 600; } td.n, th.n { text-align: right; }
-  
-  /* Chips */
-  .chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 10px; }
-  .chip { background: var(--bg2); color: var(--text); border-radius: 999px; padding: 5px 12px; font-size: 12.5px;
-          border: 0; white-space: nowrap; cursor: pointer; }
-  .chip.on { background: var(--btn); color: var(--btn-text); font-weight: 600; }
-  
-  /* Payment Cards */
-  .pay { display: flex; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--bg2); }
-  .pay:last-child { border-bottom: 0; }
-  .thumb { width: 68px; height: 68px; border-radius: 10px; object-fit: cover; background: var(--bg2); flex: none;
-           display: flex; align-items: center; justify-content: center; color: var(--hint); font-size: 24px; cursor: pointer; }
-  .info { flex: 1; min-width: 0; }
-  .l1 { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-  .ref { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
-  .ref.missing, .amt.missing { color: var(--warn); }
-  .amt { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 15px; }
-  .meta { color: var(--hint); font-size: 12px; margin-top: 2px; }
-  .badge { display: inline-block; font-size: 10.5px; border-radius: 5px; padding: 1px 6px; font-weight: 700; color: #fff; text-transform: uppercase; }
-  .b-pending { background: var(--hint); } .b-verified { background: var(--ok); } .b-rejected { background: var(--bad); }
-  .b-dup { background: var(--warn); }
-  .note { font-size: 12px; color: var(--warn); margin-top: 3px; }
-  .note.bad { color: var(--bad); font-weight: 600; } .note.good { color: var(--ok); }
-  details { font-size: 12px; color: var(--hint); margin-top: 4px; }
-  details pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0 0; font-size: 11px; background: var(--bg2); padding: 6px; border-radius: 6px; }
-  .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-  .edit { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
-  .edit input { flex: 1; min-width: 110px; padding: 6px 8px; }
-  .empty { text-align: center; color: var(--hint); padding: 24px 0; font-size: 13.5px; }
+  .tip { display: flex; gap: 10px; background: var(--accent-soft); border-radius: 12px; padding: 12px 14px;
+         font-size: 13.5px; margin-bottom: 16px; }
+  .tip .ic { font-size: 18px; line-height: 1.2; }
+  .tip.ok { background: var(--ok-soft); }
+
+  /* ---------- period controls ---------- */
+  .segmented { display: flex; background: var(--bg); border-radius: 12px; padding: 4px; gap: 4px; box-shadow: var(--shadow); }
+  .seg { flex: 1; border: 0; background: none; padding: 8px 6px; border-radius: 9px; font-weight: 650; font-size: 13.5px;
+         color: var(--hint); cursor: pointer; }
+  .seg.active { background: var(--accent); color: var(--accent-text); }
+  .period-row { display: flex; gap: 8px; margin: 10px 0 14px; }
+  .period-row select { background-color: var(--bg); box-shadow: var(--shadow); font-weight: 600; }
+  .store-pick { margin-bottom: 10px; }
+  .store-pick select { background-color: var(--bg); box-shadow: var(--shadow); font-weight: 650; }
+
+  /* ---------- hero summary ---------- */
+  .hero { background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, #000));
+          color: #fff; border-radius: 20px; padding: 18px; margin-bottom: 14px; box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 30%, transparent); }
+  .hero .lbl { font-size: 13px; opacity: .85; font-weight: 600; }
+  .hero .big { font-size: 32px; font-weight: 800; letter-spacing: -.02em; margin: 2px 0 2px; }
+  .hero .big small { font-size: 15px; font-weight: 600; opacity: .8; margin-left: 4px; }
+  .hero .of { font-size: 13px; opacity: .85; }
+  .bar { height: 7px; border-radius: 99px; background: rgba(255,255,255,.25); margin: 12px 0 14px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: #fff; border-radius: 99px; transition: width .4s; }
+  .hero-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .hs { background: rgba(255,255,255,.14); border-radius: 12px; padding: 8px 10px; }
+  .hs b { display: block; font-size: 16px; }
+  .hs span { font-size: 11.5px; opacity: .85; }
+
+  .alert { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; border: 0; cursor: pointer;
+           background: var(--warn-soft); color: var(--text); border-radius: 14px; padding: 13px 14px; margin-bottom: 14px; }
+  .alert.bad { background: var(--bad-soft); }
+  .alert .ic { font-size: 22px; }
+  .alert b { display: block; font-size: 14.5px; }
+  .alert span { font-size: 12.5px; color: var(--hint); }
+  .alert .go { margin-left: auto; color: var(--hint); font-size: 20px; }
+
+  /* ---------- breakdown bars ---------- */
+  .bk-row { padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .bk-row:last-child { border-bottom: 0; }
+  .bk-top { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+  .bk-top .n { color: var(--hint); font-size: 12.5px; font-weight: 500; }
+  .bk-bar { height: 6px; background: var(--bg2); border-radius: 99px; margin-top: 6px; overflow: hidden; }
+  .bk-bar i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+  .bk-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+
+  /* ---------- chips ---------- */
+  .chips { display: flex; gap: 7px; overflow-x: auto; padding: 2px 0 10px; scrollbar-width: none; }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip { border: 0; background: var(--bg2); color: var(--text); border-radius: 99px; padding: 7px 13px; font-size: 13px;
+          font-weight: 600; white-space: nowrap; cursor: pointer; }
+  .chip .c { color: var(--hint); margin-left: 3px; font-weight: 500; }
+  .chip.on { background: var(--accent); color: var(--accent-text); }
+  .chip.on .c { color: inherit; opacity: .8; }
+  .search { position: relative; margin-bottom: 10px; }
+  .search input { padding-left: 38px; }
+  .search::before { content: "🔍"; position: absolute; left: 13px; top: 50%; transform: translateY(-50%); font-size: 14px; opacity: .6; }
+
+  /* ---------- transaction cards ---------- */
+  .tx { display: flex; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .tx:last-child { border-bottom: 0; }
+  .thumb { width: 56px; height: 56px; border-radius: 12px; object-fit: cover; background: var(--bg2); flex: none;
+           display: grid; place-items: center; font-size: 22px; cursor: zoom-in; }
+  .tx-body { flex: 1; min-width: 0; }
+  .tx-l1 { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .tx-amt { font-size: 16.5px; font-weight: 750; white-space: nowrap; }
+  .tx-amt.missing { color: var(--warn); font-size: 14px; }
+  .tx-ref { font-size: 12.5px; color: var(--hint); overflow-wrap: anywhere; }
+  .tx-ref.missing { color: var(--warn); font-weight: 600; }
+  .tx-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px; font-size: 12.5px; color: var(--hint); }
+  .pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 700; padding: 3px 9px;
+          border-radius: 99px; }
+  .pill.pending { background: var(--bg2); color: var(--hint); }
+  .pill.verified { background: var(--ok-soft); color: var(--ok); }
+  .pill.rejected { background: var(--bad-soft); color: var(--bad); }
+  .pill.dup { background: var(--warn-soft); color: var(--warn); }
+  .msg { font-size: 12.5px; margin-top: 6px; padding: 6px 9px; border-radius: 9px; background: var(--bg2); }
+  .msg.bad { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+  .msg.good { background: var(--ok-soft); color: var(--ok); }
+  .msg.warn { background: var(--warn-soft); color: color-mix(in srgb, var(--warn) 75%, var(--text)); }
+  .tx-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .more-box { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+  .more-box pre { white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg2);
+                  padding: 8px; border-radius: 8px; margin: 8px 0 0; color: var(--hint); }
+  .edit-row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .edit-row input { flex: 1; min-width: 120px; padding: 9px 11px; }
+
+  /* ---------- people / store rows ---------- */
+  .person { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .person:last-child { border-bottom: 0; }
+  .avatar { width: 40px; height: 40px; border-radius: 50%; flex: none; display: grid; place-items: center;
+            font-weight: 750; color: #fff; font-size: 15px; }
+  .person .who { flex: 1; min-width: 0; }
+  .person .who b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .store { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .store:last-child { border-bottom: 0; }
+  .store-head { display: flex; gap: 12px; align-items: center; }
+  .store-figs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+  .fig { background: var(--bg2); border-radius: 11px; padding: 8px 10px; }
+  .fig b { display: block; font-size: 14.5px; }
+  .fig span { font-size: 11.5px; color: var(--hint); }
+  .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 14px; }
+  .tile { background: var(--bg); border-radius: var(--radius); padding: 14px; box-shadow: var(--shadow); }
+  .tile b { display: block; font-size: 21px; font-weight: 800; }
+  .tile span { font-size: 12.5px; color: var(--hint); }
+  .status-dot { font-size: 12px; font-weight: 700; }
+  .status-dot.on { color: var(--ok); } .status-dot.off { color: var(--hint); }
+  .acc-status { font-size: 12px; font-weight: 700; margin-left: 6px; }
+  .acc-status.set { color: var(--ok); } .acc-status.unset { color: var(--warn); }
+
+  .diff { margin-top: 10px; font-weight: 650; font-size: 14px; padding: 10px 12px; border-radius: 10px; }
+  .diff.ok { background: var(--ok-soft); color: var(--ok); }
+  .diff.bad { background: var(--bad-soft); color: var(--bad); }
+
+  .empty { text-align: center; color: var(--hint); padding: 28px 10px; font-size: 14px; }
+  .empty .ic { font-size: 34px; display: block; margin-bottom: 6px; }
+
+  /* ---------- loading, toast, viewer ---------- */
+  .skel { background: linear-gradient(90deg, var(--bg) 25%, var(--bg2) 50%, var(--bg) 75%); background-size: 200% 100%;
+          animation: sh 1.2s infinite; border-radius: var(--radius); }
+  @keyframes sh { to { background-position: -200% 0; } }
+  #boot { padding-top: 6px; }
+  #boot .skel { height: 120px; margin-bottom: 14px; }
+  #gate { text-align: center; padding: 60px 20px; }
+  #gate .ic { font-size: 54px; }
+  #gate h1 { font-size: 21px; margin: 12px 0 6px; }
+  #gate .idbox { display: inline-flex; align-items: center; gap: 10px; background: var(--bg); box-shadow: var(--shadow);
+                 border-radius: 14px; padding: 12px 18px; font-size: 24px; font-weight: 800; margin: 14px 0; }
+  #toast { position: fixed; left: 50%; bottom: calc(86px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px);
+           background: color-mix(in srgb, var(--text) 92%, transparent); color: var(--bg); padding: 10px 16px;
+           border-radius: 12px; font-size: 14px; font-weight: 600; opacity: 0; pointer-events: none;
+           transition: all .25s; z-index: 50; max-width: 90%; text-align: center; }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
   #viewer { position: fixed; inset: 0; background: rgba(0,0,0,.92); display: none; align-items: center;
-            justify-content: center; z-index: 100; cursor: pointer; }
-  #viewer img { max-width: 95%; max-height: 95%; border-radius: 8px; }
-  #msg { text-align: center; padding: 50px 16px; color: var(--hint); font-size: 15px; }
+            justify-content: center; z-index: 100; cursor: zoom-out; }
+  #viewer img { max-width: 94%; max-height: 92%; border-radius: 10px; }
 </style>
 </head>
 <body>
 <main>
-  <div id="msg">Loading…</div>
-  <div id="app" hidden>
-    
-    <!-- Top Bar with Role & Store Context -->
-    <div class="header-bar">
-      <div class="header-biz">
-        <h1 id="bizTitle">Dashboard</h1>
-        <span class="badge-role" id="roleBadge">Role</span>
+  <!-- Loading placeholder -->
+  <div id="boot"><div class="skel" style="height:48px"></div><div class="skel" style="height:190px"></div><div class="skel"></div></div>
+
+  <!-- Not registered / errors -->
+  <div id="gate" class="hidden"></div>
+
+  <div id="app" class="hidden">
+    <header class="top">
+      <div class="logo" id="logo">T</div>
+      <div class="top-text">
+        <h1 id="title">Dashboard</h1>
+        <div class="role" id="roleLine"></div>
       </div>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <select id="bizSelect" style="display:none;"></select>
-        <button class="ghost small" id="refresh" title="Refresh data">↻</button>
+      <button class="icon-btn" id="refresh" title="Refresh" aria-label="Refresh">↻</button>
+    </header>
+
+    <!-- ===== ADMIN: stores ===== -->
+    <section id="viewStores" class="view hidden">
+      <div class="tiles" id="platformTiles"></div>
+      <div class="card">
+        <div class="card-title">
+          <h2>Stores & owners</h2>
+          <button class="btn sm soft" data-goto="viewAddOwner">＋ Add owner</button>
+        </div>
+        <div id="storesList"></div>
       </div>
-    </div>
+    </section>
 
-    <!-- Navigation Tabs for BOT OWNER (Super Admin) -->
-    <nav class="main-nav" id="navBotOwner" style="display:none;">
-      <button class="nav-btn active" data-tab="tabBotStores">🏢 Client Stores</button>
-      <button class="nav-btn" data-tab="tabBotRequests" id="navBotRequests">
-        ⏳ Owner Requests <span id="reqBadge" style="display:none; background:var(--bad); color:#fff; border-radius:10px; padding:1px 6px; font-size:11px; margin-left:2px;"></span>
-      </button>
-      <button class="nav-btn" data-tab="tabBotOnboard">➕ Onboard Owner</button>
-      <button class="nav-btn" data-tab="tabSales" id="navBotSales">📊 Store Ledger</button>
-    </nav>
-
-    <!-- Navigation Tabs for BUSINESS OWNER -->
-    <nav class="main-nav" id="navStoreOwner" style="display:none;">
-      <button class="nav-btn active" data-tab="tabSales">📊 Sales & Transactions</button>
-      <button class="nav-btn" data-tab="tabAccounts">🏦 Accounts Setup</button>
-      <button class="nav-btn" data-tab="tabWaiters">👥 Cashiers (Owner Only)</button>
-    </nav>
-
-    <!-- Banner for CASHIERS (Waiters) -->
-    <div id="cashierBanner" class="notice-box ok" style="display:none; margin-bottom:12px;">
-      📸 <b>Cashier Mode:</b> Send customer payment photos / screenshots directly to <b>@kifiya_checker_bot</b> in Telegram. The bot verifies the receipt and alerts your store owner immediately.
-    </div>
-
-    <!-- ==================== TIER 1: BOT OWNER TABS ==================== -->
-    <!-- Tab: Registered Businesses & Owners List -->
-    <div id="tabBotStores" class="tab-pane" style="display:none;">
-      <section class="card" id="platformStatsCard">
-        <h2>⚡ Platform Overview</h2>
-        <div class="stats" id="platformStats"></div>
-      </section>
-
-      <section class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-          <h2 style="margin:0;">Registered Business Clients & Owners</h2>
-          <button class="small ok" id="btnGoOnboard">➕ Add New Business</button>
-        </div>
-        <div class="notice-box">
-          👑 <b>Bot Owner Role:</b> You control the platform. You register, update, and remove business owners. Only the business owners manage their own cashiers.
-        </div>
-        <div id="allStoresList">Loading businesses…</div>
-      </section>
-    </div>
-
-    <!-- Tab: Pending Business Owner Requests -->
-    <div id="tabBotRequests" class="tab-pane" style="display:none;">
-      <section class="card">
-        <h2>⏳ Pending Business Owner Applications</h2>
-        <div class="notice-box">
-          👑 <b>Review Client Applications:</b> Users who started the bot and submitted a request to register their cafe or supermarket appear here. Approve them to grant instant Store Owner access.
-        </div>
-        <div id="pendingBizRequestsList">Loading applications…</div>
-      </section>
-    </div>
-
-    <!-- Tab: Onboard Business Owner Manually -->
-    <div id="tabBotOnboard" class="tab-pane" style="display:none;">
-      <section class="card">
-        <h2>🏢 Register & Onboard Business Owner</h2>
-        <div class="notice-box">
-          👑 <b>Direct Onboard:</b> Enter the client details and assign their Telegram ID. They will immediately receive access to their Business Owner dashboard.
-        </div>
-
+    <!-- ===== ADMIN: add owner ===== -->
+    <section id="viewAddOwner" class="view hidden">
+      <div class="card">
+        <div class="card-title"><h2>Add a business owner</h2></div>
+        <div class="tip"><span class="ic">💡</span><div>Ask the owner to send <b>/start</b> to the bot. It replies with their Telegram ID. Enter that number here.</div></div>
         <form id="formNewBusiness">
-          <div class="form-group">
-            <label>Business / Store Name *</label>
-            <input type="text" id="inpNewBizName" placeholder="e.g. Friendship Supermarket" required>
+          <div class="field">
+            <label for="inpNewBizName">Store name</label>
+            <input id="inpNewBizName" placeholder="e.g. Abebe Cafe" required>
           </div>
-
-          <div class="form-group">
-            <label>Owner Telegram ID or @Username *</label>
-            <input type="text" id="inpNewBizOwner" placeholder="e.g. 987654321 or @client_owner" required>
-            <div class="form-help">Ask the client to send /start to @kifiya_checker_bot to see their Telegram ID.</div>
+          <div class="field">
+            <label for="inpNewBizOwner">Owner's Telegram ID</label>
+            <input id="inpNewBizOwner" inputmode="numeric" placeholder="e.g. 987654321" required>
           </div>
-
-          <div class="form-group">
-            <label>Cashier Join Code (optional)</label>
-            <input type="text" id="inpNewBizCode" placeholder="e.g. friendship">
-            <div class="form-help">Short code used by their cashiers when requesting to join.</div>
+          <div class="field">
+            <label for="inpNewBizCbe">CBE account <span class="opt">(optional)</span></label>
+            <input id="inpNewBizCbe" inputmode="numeric" placeholder="13 digits, e.g. 1000123456076">
           </div>
-
-          <div class="form-group">
-            <label>Store CBE Account (optional)</label>
-            <input type="text" id="inpNewBizCbe" placeholder="e.g. 1000123456076">
+          <div class="field">
+            <label for="inpNewBizTb">telebirr number <span class="opt">(optional)</span></label>
+            <input id="inpNewBizTb" inputmode="numeric" placeholder="e.g. 0911223344">
           </div>
-
-          <div class="form-group">
-            <label>Store telebirr (optional)</label>
-            <input type="text" id="inpNewBizTb" placeholder="e.g. 0911223344">
+          <div class="field">
+            <label for="inpNewBizNames">Account holder name <span class="opt">(optional)</span></label>
+            <input id="inpNewBizNames" placeholder="As shown on receipts">
+            <div class="help">The owner can also set accounts later from their own dashboard.</div>
           </div>
-
-          <div class="form-group">
-            <label>Store Legal Names (optional)</label>
-            <input type="text" id="inpNewBizNames" placeholder="e.g. Friendship Supermarket PLC">
-          </div>
-
-          <button type="submit" class="ok" style="width:100%; padding:11px;">🏢 Register & Onboard Store Owner</button>
+          <button type="submit" class="btn block">Add owner</button>
         </form>
-      </section>
-    </div>
+      </div>
+    </section>
 
-    <!-- ==================== TIER 2 & 3: SALES & TRANSACTIONS ==================== -->
-    <div id="tabSales" class="tab-pane">
-      <div class="bar">
-        <select id="periodValSelect"></select>
-        <button class="ghost" id="btnPdf" title="Download PDF Report">📄 PDF</button>
-        <button class="ghost" id="export" title="Export CSV">📥 CSV</button>
+    <!-- ===== SALES (everyone) ===== -->
+    <section id="viewSales" class="view hidden">
+      <div id="waiterTip" class="tip ok hidden"><span class="ic">📸</span><div>Send customer payment photos to the bot in Telegram. They are checked with the bank and sent to your owner.</div></div>
+
+      <div class="store-pick hidden" id="storePick"><select id="bizSelect" aria-label="Store"></select></div>
+
+      <div class="segmented" id="periodTabs">
+        <button class="seg active" data-period="day">Day</button>
+        <button class="seg" data-period="month">Month</button>
+        <button class="seg" data-period="year">Year</button>
+      </div>
+      <div class="period-row">
+        <select id="periodValSelect" aria-label="Period"></select>
       </div>
 
-      <div class="period-tabs">
-        <button class="period-tab active" data-period="day">Daily</button>
-        <button class="period-tab" data-period="month">Monthly</button>
-        <button class="period-tab" data-period="year">Yearly</button>
+      <div class="hero" id="hero"></div>
+      <div id="attention"></div>
+
+      <div class="btn-row hidden" id="downloads" style="margin-bottom:14px">
+        <button class="btn plain" id="btnPdf">📄 PDF report</button>
+        <button class="btn plain" id="export">📊 Excel (CSV)</button>
       </div>
 
-      <!-- Summary KPIs -->
-      <section class="card">
-        <h2 id="kpiHeading">Sales Summary</h2>
-        <div class="stats" id="stats"></div>
-      </section>
-
-      <!-- Bank Statement Reconciliation (Owner only, Daily only) -->
-      <section class="card" id="bankCheckSection" style="display:none;">
-        <h2>Reconcile with Bank Statement</h2>
-        <div class="row">
-          <input id="bank" type="number" inputmode="decimal" step="0.01" placeholder="Bank statement closing total">
-          <button id="saveBank">Save Total</button>
+      <div class="card hidden" id="breakdownCard">
+        <div class="card-title"><h2>Breakdown</h2></div>
+        <div class="bk-tabs" id="bkTabs">
+          <button class="chip on" data-bk="waiter">Waiters</button>
+          <button class="chip" data-bk="bank">Banks</button>
+          <button class="chip" data-bk="customer">Customers</button>
         </div>
-        <div class="diff" id="diff"></div>
-      </section>
+        <div id="breakdown"></div>
+      </div>
 
-      <!-- Sales by Cashier (Owner only) -->
-      <section class="card" id="secWaitersBreakdown" style="display:none;">
-        <h2>Sales by Cashier / Counter</h2>
-        <table><thead><tr><th>Cashier / Counter</th><th class="n">Tx</th><th class="n">Total</th><th class="n">Verified</th></tr></thead>
-          <tbody id="waiters"></tbody></table>
-      </section>
-
-      <!-- Top Paying Customers (Owner only) -->
-      <section class="card" id="secCustomersBreakdown" style="display:none;">
-        <h2>Top Paying Customers</h2>
-        <table><thead><tr><th>Customer (Payer)</th><th class="n">Payments</th><th class="n">Total Spent</th></tr></thead>
-          <tbody id="customers"></tbody></table>
-      </section>
-
-      <!-- Sales by Payment System (Owner only) -->
-      <section class="card" id="secBanksBreakdown" style="display:none;">
-        <h2>By Payment System / Bank</h2>
-        <table><thead><tr><th>Bank / System</th><th class="n">Sales</th><th class="n">Total Amount</th></tr></thead>
-          <tbody id="banks"></tbody></table>
-      </section>
-
-      <!-- Transactions Ledger -->
-      <section class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px">
-          <h2 style="margin:0" id="ledgerTitle">Transactions Ledger</h2>
-          <button class="small ok" id="verifyAll" style="display:none;">Verify clean pending</button>
+      <div class="card hidden" id="bankCheckSection">
+        <div class="card-title"><h2>Match with bank statement</h2></div>
+        <div class="sub" style="margin-bottom:10px">Enter the total from your bank statement for this day to see if anything is missing.</div>
+        <div style="display:flex; gap:8px">
+          <input id="bank" type="number" inputmode="decimal" step="0.01" placeholder="Bank statement total">
+          <button class="btn" id="saveBank">Check</button>
         </div>
-        <input id="search" type="search" placeholder="Search customer, cashier, code, bank, amount…" style="width:100%;margin-bottom:8px">
+        <div id="diff"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h2 id="ledgerTitle">Transactions</h2>
+          <button class="btn sm soft hidden" id="verifyAll">✓ Verify all clean</button>
+        </div>
+        <div class="search"><input id="search" type="search" placeholder="Search code, waiter, amount, customer…"></div>
         <div class="chips" id="chips"></div>
         <div id="list"></div>
-      </section>
-    </div>
-
-    <!-- ==================== TIER 2: BUSINESS OWNER TABS ==================== -->
-    <!-- Tab: Payment Accounts & Anti-Fake Setup -->
-    <div id="tabAccounts" class="tab-pane" style="display:none;">
-      <section class="card">
-        <h2>🏦 Store Payment Receiving Accounts</h2>
-        <div class="notice-box">
-          🔒 <b>Strict Anti-Fraud Protection:</b> All customer transactions are verified against these receiving accounts. Any receipt sent to another account will be automatically <b>REJECTED</b> as invalid.
-        </div>
-
-        <form id="formAccounts">
-          <div class="form-group">
-            <label>Commercial Bank of Ethiopia (CBE) Account</label>
-            <input type="text" id="inpCbe" placeholder="e.g. 1000123456076 (13 digits)">
-            <div class="form-help">Your 13-digit CBE account. Used for automated live bank verification.</div>
-          </div>
-
-          <div class="form-group">
-            <label>telebirr Phone or Merchant Till Number</label>
-            <input type="text" id="inpTelebirr" placeholder="e.g. 0911223344 or 582910">
-            <div class="form-help">Your telebirr phone number or merchant till code.</div>
-          </div>
-
-          <div class="form-group">
-            <label>Legal Account Holder Name(s)</label>
-            <input type="text" id="inpNames" placeholder="e.g. Bole Cafe PLC, Abebe Kebede">
-            <div class="form-help">The exact legal names that appear on your bank transfer receipts.</div>
-          </div>
-
-          <div class="form-group">
-            <label>Cashier Join Code</label>
-            <input type="text" id="inpCode" placeholder="e.g. bolecafe">
-            <div class="form-help">The join code cashiers use when requesting to join your store.</div>
-          </div>
-
-          <button type="submit" class="ok" style="width:100%; padding:11px;">💾 Save Accounts & Fraud Rules</button>
-        </form>
-      </section>
-    </div>
-
-    <!-- Tab: Cashiers Management (EXCLUSIVE TO STORE OWNER) -->
-    <div id="tabWaiters" class="tab-pane" style="display:none;">
-      <div class="notice-box ok" id="ownerCodeNotice" style="margin-bottom:12px;">
-        🔑 <b>Store Join Code:</b> <code id="dispBizCode" style="font-size:14px; font-weight:700;">loading…</code><br>
-        Share this code with your cashiers so they can request to join your store from the bot.
       </div>
+    </section>
 
-      <section class="card">
-        <h2>➕ Register a New Cashier / Waiter</h2>
-        <div class="notice-box">
-          🔒 <b>Business Owner Control:</b> Only you, the store owner, can add, update, and remove cashiers for this store.
-        </div>
-
+    <!-- ===== OWNER: waiters ===== -->
+    <section id="viewWaiters" class="view hidden">
+      <div class="card">
+        <div class="card-title"><h2>Add a waiter</h2></div>
+        <div class="tip"><span class="ic">💡</span><div>Ask the waiter to send <b>/start</b> to the bot. It replies with their Telegram ID. Enter that number here.</div></div>
         <form id="formAddWaiter">
-          <div class="form-group">
-            <label>Cashier Telegram ID or @Username</label>
-            <input type="text" id="inpWaiterId" placeholder="e.g. 987654321 or @username" required>
-            <div class="form-help">Ask the cashier to send /start to @kifiya_checker_bot to see their Telegram ID.</div>
+          <div class="field">
+            <label for="inpWaiterId">Waiter's Telegram ID</label>
+            <input id="inpWaiterId" inputmode="numeric" placeholder="e.g. 987654321" required>
           </div>
-
-          <div class="form-group">
-            <label>Counter / Display Name</label>
-            <input type="text" id="inpCounterName" placeholder="e.g. Counter 1 - Meron" required>
-            <div class="form-help">This name will appear on all transaction cards and reports.</div>
+          <div class="field">
+            <label for="inpCounterName">Name <span class="opt">(optional)</span></label>
+            <input id="inpCounterName" placeholder="e.g. Meron">
+            <div class="help">Shown on their payments and in reports.</div>
           </div>
-
-          <button type="submit" class="ok" style="width:100%; padding:10px;">➕ Register Cashier</button>
+          <button type="submit" class="btn block">Add waiter</button>
         </form>
-      </section>
+      </div>
+      <div class="card">
+        <div class="card-title"><h2>My waiters</h2><span class="sub" id="waiterCount"></span></div>
+        <div id="waitersList"></div>
+      </div>
+    </section>
 
-      <!-- Pending Approval Requests -->
-      <section class="card" id="pendingWaitersCard" style="display:none;">
-        <h2 style="color:var(--warn)">⏳ Pending Cashier Join Requests</h2>
-        <div id="pendingWaitersList"></div>
-      </section>
-
-      <!-- Active Cashiers List -->
-      <section class="card">
-        <h2>Registered Cashiers</h2>
-        <div id="registeredWaitersList">Loading cashiers…</div>
-      </section>
-    </div>
-
+    <!-- ===== OWNER: accounts ===== -->
+    <section id="viewAccounts" class="view hidden">
+      <div class="card">
+        <div class="card-title"><h2>Payment accounts</h2></div>
+        <div class="tip"><span class="ic">🔒</span><div>Every receipt is checked against these. A payment sent to any other account is flagged for you.</div></div>
+        <form id="formAccounts">
+          <div class="field">
+            <label for="inpCbe">CBE account <span class="acc-status" id="stCbe"></span></label>
+            <input id="inpCbe" inputmode="numeric" placeholder="13 digits, e.g. 1000123456076">
+            <div class="help">Used to confirm CBE payments directly with the bank.</div>
+          </div>
+          <div class="field">
+            <label for="inpTelebirr">telebirr number <span class="acc-status" id="stTb"></span></label>
+            <input id="inpTelebirr" inputmode="numeric" placeholder="Phone or merchant till, e.g. 0911223344">
+          </div>
+          <div class="field">
+            <label for="inpNames">Account holder name <span class="acc-status" id="stNames"></span></label>
+            <input id="inpNames" placeholder="e.g. Abebe Kebede, Abebe Cafe PLC">
+            <div class="help">Exactly as it appears on receipts. Separate several names with commas.</div>
+          </div>
+          <button type="submit" class="btn block">Save</button>
+        </form>
+      </div>
+    </section>
   </div>
 </main>
-<div id="viewer"><img alt="Receipt Fullscreen"></div>
+
+<nav class="tabbar hidden" id="tabbar"><div class="tabbar-inner" id="tabbarInner"></div></nav>
+<div id="toast"></div>
+<div id="viewer"><img alt="Receipt"></div>
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
 const AUTH = tg ? tg.initData : "";
-if (tg) { tg.ready(); tg.expand(); }
+if (tg) {
+  tg.ready(); tg.expand();
+  document.documentElement.setAttribute("data-tg", "1");
+}
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let CURRENCY = "ETB";
-
-const money = (v) => v == null ? "—" :
-  Number(v).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " " + CURRENCY;
+const fmt = (v) => Number(v || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const money = (v) => v == null ? "—" : fmt(v) + " " + CURRENCY;
 
 const state = {
-  me: null,
-  activeBizId: null,
-  periodType: "day",
-  periodValue: "",
-  data: null,
-  filter: "all",
-  q: "",
-  editing: null
+  me: null, role: "guest", activeBizId: null,
+  periodType: "day", periodValue: "", data: null,
+  filter: "all", q: "", editing: null, open: new Set(), bk: "waiter",
 };
 
 const CHECK_ICONS = { ok: "✅", mismatch: "🔴", not_found: "🔴", error: "⚠️", unsupported: "ℹ️" };
+const STATUS_LABEL = { pending: "⏳ To review", verified: "✓ Verified", rejected: "✗ Rejected" };
 
 const FILTERS = [
   ["all", "All", () => true],
-  ["pending", "Pending", (p) => p.status === "pending" && !p.duplicate_of],
+  ["pending", "To review", (p) => p.status === "pending" && !p.duplicate_of],
+  ["problems", "🚩 Problems", (p) => p.problem],
   ["verified", "Verified", (p) => p.status === "verified"],
   ["rejected", "Rejected", (p) => p.status === "rejected"],
-  ["problems", "🚩 Problems", (p) => p.problem],
-  ["dup", "⚠️ Duplicates", (p) => p.duplicate_of && p.status === "pending"],
-  ["missing", "❓ Missing info", (p) => p.status !== "rejected" && (p.amount == null || !p.tx_ref)],
+  ["dup", "Duplicates", (p) => p.duplicate_of && p.status === "pending"],
+  ["missing", "Missing info", (p) => p.status !== "rejected" && (p.amount == null || !p.tx_ref)],
 ];
 
+const TABS = {
+  superadmin: [["viewStores", "🏢", "Stores"], ["viewSales", "📊", "Sales"], ["viewAddOwner", "➕", "Add owner"]],
+  owner: [["viewSales", "📊", "Sales"], ["viewWaiters", "👥", "Waiters"], ["viewAccounts", "🏦", "Accounts"]],
+  waiter: [],
+};
+
+// ------------------------------------------------------------------ helpers
 async function api(path, method = "GET", body) {
   const r = await fetch(path, {
     method,
     headers: Object.assign({"X-Telegram-Init-Data": AUTH}, body ? {"Content-Type": "application/json"} : {}),
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!r.ok) throw new Error(await r.text() || ("HTTP " + r.status));
+  if (!r.ok) {
+    const t = await r.text();
+    let m = t;
+    try { m = JSON.parse(t).error || t; } catch (e) {}
+    throw new Error(m || ("Something went wrong (" + r.status + ")"));
+  }
   return r.json();
 }
-
 function alertMsg(text) { tg ? tg.showAlert(text) : alert(text); }
-function confirmMsg(text) {
-  return new Promise((res) => tg ? tg.showConfirm(text, res) : res(confirm(text)));
-}
+function confirmMsg(text) { return new Promise((res) => tg ? tg.showConfirm(text, res) : res(confirm(text))); }
 function haptic(kind) { try { tg.HapticFeedback.notificationOccurred(kind); } catch (e) {} }
-
-async function init() {
-  if (!AUTH) {
-    $("#msg").textContent = "Please open this dashboard from inside the Telegram bot.";
-    return;
+let toastTimer;
+function toast(text) {
+  const t = $("#toast");
+  t.textContent = text; t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2400);
+}
+const COLORS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb", "#faa774"];
+function avatar(name, id) {
+  const initials = String(name || "?").trim().split(/\s+/).slice(0, 2).map((w) => w[0] || "").join("").toUpperCase() || "?";
+  return `<div class="avatar" style="background:${COLORS[Math.abs(Number(id) || 0) % COLORS.length]}">${esc(initials)}</div>`;
+}
+function prettyPeriod(type, val) {
+  if (!val) return "";
+  if (type === "year") return val;
+  if (type === "month") {
+    const d = new Date(val + "-01T00:00:00");
+    return isNaN(d) ? val : d.toLocaleDateString(undefined, {month: "long", year: "numeric"});
   }
+  const d = new Date(val + "T00:00:00");
+  if (isNaN(d)) return val;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - d) / 86400000);
+  const base = d.toLocaleDateString(undefined, {weekday: "short", day: "numeric", month: "short"});
+  return diff === 0 ? `Today · ${base}` : diff === 1 ? `Yesterday · ${base}` : base;
+}
+async function busy(btn, fn) {
+  const old = btn.innerHTML; btn.disabled = true;
+  try { await fn(); } catch (err) { haptic("error"); alertMsg(err.message); }
+  finally { btn.disabled = false; btn.innerHTML = old; }
+}
+
+// ------------------------------------------------------------------ start
+async function init() {
+  if (!AUTH) return showGate("📱", "Open this inside Telegram", "Please open the dashboard from the bot's Dashboard button.");
   try {
     const me = await api("api/me");
     state.me = me;
+    state.role = me.role;
+    const stores = me.is_superadmin ? me.owned_businesses : (me.owned_businesses.length ? me.owned_businesses : me.waiter_businesses);
 
-    const roleBadge = $("#roleBadge");
-    roleBadge.className = "badge-role role-" + me.role;
-    roleBadge.textContent = me.role === "superadmin" ? "Platform Owner 👑" :
-                           (me.role === "owner" ? "Store Owner 🏢" : (me.role === "waiter" ? "Cashier 🛒" : "Guest"));
-
-    // If User has no businesses or roles yet -> ONBOARDING & REQUEST PORTAL
-    const stores = me.owned_businesses.length ? me.owned_businesses : me.waiter_businesses;
     if (!stores.length && !me.is_superadmin) {
-      const pendingReq = me.pending_business_request;
-      $("#msg").innerHTML = `
-        <div style="max-width:540px; margin:0 auto; padding-top:10px;">
-          <div style="text-align:center; margin-bottom:16px;">
-            <h1 style="font-size:20px; font-weight:800; margin:0 0 6px;">👋 Welcome to Kifiya</h1>
-            <p style="color:var(--hint); font-size:13px; margin:0;">
-              Your Telegram User ID: <code style="font-size:14px; background:var(--bg); padding:2px 8px; border-radius:6px; font-weight:700; color:var(--text);">${me.user_id}</code>
-            </p>
-          </div>
-
-          ${pendingReq ? `
-            <div class="notice-box warn" style="margin-bottom:14px;">
-              ⏳ <b>Business Owner Application Under Review</b><br>
-              Your request to register <b>${esc(pendingReq.business_name)}</b> is currently pending approval by the platform admin. You will receive a notification in Telegram as soon as your store is approved!
-            </div>
-          ` : ""}
-
-          <div class="period-tabs" style="margin-bottom:14px;">
-            <button class="period-tab active" id="btnTabGuestBiz">🏢 Register as Business Owner</button>
-            <button class="period-tab" id="btnTabGuestWaiter">🛒 Join Store as Cashier</button>
-          </div>
-
-          <!-- Option 1: Business Owner Request Form -->
-          <div id="paneGuestBiz" class="card" style="${pendingReq ? 'display:none;' : ''}">
-            <h2>🏢 Request to Register as Business Owner</h2>
-            <div class="notice-box">
-              Register your cafe, supermarket, or shop. Your application will be sent to the platform admin. Once approved, you gain full control as Store Owner!
-            </div>
-            <form id="formReqBiz">
-              <div class="form-group">
-                <label>Business / Store Name *</label>
-                <input type="text" id="inpReqBizName" placeholder="e.g. Bole Branch Cafe" required>
-              </div>
-              <div class="form-group">
-                <label>Business Category</label>
-                <select id="inpReqBizCat">
-                  <option value="Cafe">☕ Cafe / Coffee Shop</option>
-                  <option value="Supermarket">🛒 Supermarket / Grocery</option>
-                  <option value="Restaurant">🍽️ Restaurant</option>
-                  <option value="Retail">🛍️ Retail Store / Shop</option>
-                  <option value="Other">🏢 Other Business</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>Contact Phone Number *</label>
-                <input type="tel" id="inpReqBizPhone" placeholder="e.g. 0911223344" required>
-              </div>
-              <div class="form-group">
-                <label>Desired Store Code</label>
-                <input type="text" id="inpReqBizCode" placeholder="e.g. bolecafe (letters & numbers only)">
-                <div class="form-help">Your cashiers will use this code to join your store.</div>
-              </div>
-              <div class="form-group">
-                <label>CBE 13-digit Account Number (optional)</label>
-                <input type="text" id="inpReqBizCbe" placeholder="e.g. 1000123456076">
-              </div>
-              <div class="form-group">
-                <label>telebirr Phone or Merchant Till (optional)</label>
-                <input type="text" id="inpReqBizTb" placeholder="e.g. 0911223344 or 582910">
-              </div>
-              <div class="form-group">
-                <label>Legal Account Holder Name(s) (optional)</label>
-                <input type="text" id="inpReqBizNames" placeholder="e.g. Bole Cafe PLC, Abebe Kebede">
-              </div>
-              <button type="submit" class="ok" style="width:100%; padding:12px; font-size:14px;">🚀 Submit Application to Admin</button>
-            </form>
-          </div>
-
-          <!-- Option 2: Cashier Join Form -->
-          <div id="paneGuestWaiter" class="card" style="${pendingReq ? '' : 'display:none;'}">
-            <h2>🛒 Request to Join Store as Cashier</h2>
-            <div class="notice-box">
-              Ask your cafe or supermarket owner for their <b>Store Code</b>, then enter it below. Your join request will be sent to your store owner for 1-tap approval.
-            </div>
-            <form id="formGuestJoin">
-              <div class="form-group">
-                <label>Store Code *</label>
-                <input type="text" id="inpGuestCode" placeholder="e.g. bolecafe" required>
-                <div class="form-help">The join code provided by your business owner.</div>
-              </div>
-              <div class="form-group">
-                <label>Your Counter / Display Name *</label>
-                <input type="text" id="inpGuestName" placeholder="e.g. Counter 1 - Meron" required>
-              </div>
-              <button type="submit" class="ok" style="width:100%; padding:12px; font-size:14px;">🛒 Request Cashier Access</button>
-            </form>
-          </div>
-        </div>
-      `;
-
-      const bBiz = document.getElementById("btnTabGuestBiz");
-      const bWaiter = document.getElementById("btnTabGuestWaiter");
-      const pBiz = document.getElementById("paneGuestBiz");
-      const pWaiter = document.getElementById("paneGuestWaiter");
-
-      bBiz.addEventListener("click", () => {
-        bBiz.classList.add("active");
-        bWaiter.classList.remove("active");
-        pBiz.style.display = "block";
-        pWaiter.style.display = "none";
-      });
-
-      bWaiter.addEventListener("click", () => {
-        bWaiter.classList.add("active");
-        bBiz.classList.remove("active");
-        pWaiter.style.display = "block";
-        pBiz.style.display = "none";
-      });
-
-      const formReqBiz = document.getElementById("formReqBiz");
-      if (formReqBiz) {
-        formReqBiz.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const body = {
-            business_name: $("#inpReqBizName").value.trim(),
-            category: $("#inpReqBizCat").value,
-            phone: $("#inpReqBizPhone").value.trim(),
-            code: $("#inpReqBizCode").value.trim(),
-            cbe: $("#inpReqBizCbe").value.trim(),
-            telebirr: $("#inpReqBizTb").value.trim(),
-            names: $("#inpReqBizNames").value.trim(),
-          };
-          try {
-            const res = await api("api/request-business", "POST", body);
-            haptic("success");
-            alertMsg(res.message || "Request submitted to platform admin!");
-            location.reload();
-          } catch (err) { alertMsg(err.message); }
-        });
-      }
-
-      document.getElementById("formGuestJoin").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const code = document.getElementById("inpGuestCode").value.trim();
-        const name = document.getElementById("inpGuestName").value.trim();
-        try {
-          const res = await api("api/join", "POST", { code, name });
-          haptic("success");
-          alertMsg(res.message || "Registration request sent to store owner!");
-        } catch (err) { alertMsg(err.message); }
-      });
-
-      return;
+      return showGate("👋", "You're not registered yet",
+        `Your Telegram ID is<br><button class="idbox mono" id="copyId" style="border:0;color:var(--text);cursor:pointer">${me.user_id} <span style="font-size:15px">📋</span></button><br>
+         <b>Waiter:</b> send this number to your business owner.<br>
+         <b>Business owner:</b> send it to the admin.`);
     }
 
-    state.activeBizId = me.active_business_id || (stores.length ? stores[0].id : 1);
+    state.activeBizId = stores.length ? stores[0].id : null;
+    $("#roleLine").textContent = {superadmin: "👑 Admin", owner: "🏢 Business owner", waiter: "🛒 Waiter"}[me.role] || "";
 
-    // Business switcher
-    if (stores.length > 1 || me.is_superadmin) {
-      const bSel = $("#bizSelect");
-      bSel.style.display = "inline-block";
-      bSel.innerHTML = stores.map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("");
-      bSel.value = state.activeBizId;
-    }
-
-    // Role Navigation
     if (me.is_superadmin) {
-      $("#navBotOwner").style.display = "flex";
-      $("#bizTitle").textContent = "Platform Control";
-      switchTab("tabBotStores");
-      await loadAllStores();
-      await loadPlatformStats();
-      await loadPendingBizRequests();
-    } else if (me.role === "owner") {
-      $("#navStoreOwner").style.display = "flex";
-      $("#verifyAll").style.display = "inline-block";
-      $("#secWaitersBreakdown").style.display = "block";
-      $("#secCustomersBreakdown").style.display = "block";
-      $("#secBanksBreakdown").style.display = "block";
-      switchTab("tabSales");
-      await loadReport();
-      await loadAccountsForm();
-      await loadWaitersTab();
-    } else {
-      $("#cashierBanner").style.display = "block";
-      $("#btnPdf").style.display = "none";
-      $("#export").style.display = "none";
-      $("#ledgerTitle").textContent = "My Submitted Transactions";
-      switchTab("tabSales");
-      await loadReport();
+      $("#title").textContent = "Admin";
+      $("#roleLine").textContent = "Stores, owners and sales";
+      $("#logo").textContent = "👑";
+      if (stores.length) {
+        $("#storePick").classList.remove("hidden");
+        $("#bizSelect").innerHTML = stores.map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("");
+      }
+    } else if (me.role === "waiter") {
+      $("#waiterTip").classList.remove("hidden");
+      $("#ledgerTitle").textContent = "My payments";
+      $("#search").placeholder = "Search code or amount…";
     }
+    const isOwnerView = me.is_superadmin || me.role === "owner";
+    $("#downloads").classList.toggle("hidden", !isOwnerView);
+    $("#breakdownCard").classList.toggle("hidden", !isOwnerView);
+    $("#verifyAll").classList.toggle("hidden", !isOwnerView);
 
-    $("#msg").hidden = true;
-    $("#app").hidden = false;
+    buildTabs();
+    $("#boot").classList.add("hidden");
+    $("#app").classList.remove("hidden");
+
+    if (me.is_superadmin) {
+      go("viewStores");
+      await Promise.all([loadStores(), loadPlatform(), state.activeBizId ? loadReport() : null]);
+    } else {
+      go("viewSales");
+      await loadReport();
+      if (me.role === "owner") { fillAccounts(); loadWaiters(); }
+    }
   } catch (e) {
-    $("#msg").textContent = e.message;
+    showGate("⚠️", "Couldn't load the dashboard", esc(e.message) + "<br><br>Close and reopen it from the bot.");
   }
 }
 
-function switchTab(targetId) {
-  document.querySelectorAll(".tab-pane").forEach((p) => p.style.display = "none");
-  const target = $(`#${targetId}`);
-  if (target) target.style.display = "block";
-  document.querySelectorAll(".nav-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === targetId);
-  });
+function showGate(icon, title, html) {
+  $("#boot").classList.add("hidden");
+  $("#gate").innerHTML = `<div class="ic">${icon}</div><h1>${title}</h1><div class="sub" style="font-size:14.5px">${html}</div>`;
+  $("#gate").classList.remove("hidden");
 }
 
-// -------------------- BOT OWNER FUNCTIONS --------------------
-async function loadPlatformStats() {
+function buildTabs() {
+  const tabs = TABS[state.role] || [];
+  if (!tabs.length) return;
+  $("#tabbarInner").innerHTML = tabs.map(([id, ic, label]) =>
+    `<button class="tab" data-goto="${id}"><span class="ic">${ic}</span>${label}</button>`).join("");
+  $("#tabbar").classList.remove("hidden");
+}
+
+function go(viewId) {
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("hidden", v.id !== viewId));
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.goto === viewId));
+  window.scrollTo({top: 0});
+}
+
+// ------------------------------------------------------------------ admin
+async function loadPlatform() {
   try {
     const s = await api("api/platform/stats");
-    $("#platformStats").innerHTML = `
-      <div class="stat"><div class="v">${s.total_businesses}</div><div class="l">🏢 Total Stores</div></div>
-      <div class="stat"><div class="v" style="color:var(--ok)">${s.active_businesses}</div><div class="l">🟢 Active Stores</div></div>
-      <div class="stat"><div class="v">${s.total_cashiers}</div><div class="l">👥 Active Cashiers</div></div>
-      <div class="stat"><div class="v" style="color:var(--ok)">${money(s.total_verified_amount)}</div><div class="l">💰 Verified Sales (${s.total_verified_tx} tx)</div></div>
-    `;
+    $("#platformTiles").innerHTML = `
+      <div class="tile"><b class="num">${s.active_businesses}</b><span>Open stores</span></div>
+      <div class="tile"><b class="num">${s.total_cashiers}</b><span>Waiters</span></div>
+      <div class="tile" style="grid-column:1/-1"><b class="num" style="color:var(--ok)">${money(s.total_verified_amount)}</b>
+        <span>Verified across all stores · ${s.total_verified_tx} payments</span></div>`;
   } catch (err) { console.error(err); }
 }
 
-async function loadPendingBizRequests() {
+async function loadStores() {
   try {
-    const res = await api("api/business-requests");
-    const pending = res.pending || [];
-    const badge = $("#reqBadge");
-    if (badge) {
-      if (pending.length) {
-        badge.style.display = "inline-block";
-        badge.textContent = pending.length;
-      } else {
-        badge.style.display = "none";
-      }
-    }
-    const container = $("#pendingBizRequestsList");
-    if (!container) return;
-    if (pending.length) {
-      container.innerHTML = pending.map((r) => `
-        <div class="card" style="margin-bottom:12px; border:1px solid var(--bg2);">
-          <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">
-            <div>
-              <h3 style="margin:0; font-size:16px; font-weight:700;">${esc(r.business_name)}</h3>
-              <div style="font-size:12px; color:var(--hint); margin-top:2px;">
-                Category: <b>${esc(r.category || "General")}</b> · Desired Code: <code>${esc(r.code || "auto")}</code>
-              </div>
-            </div>
-            <span class="badge b-pending">PENDING</span>
+    const list = (await api("api/businesses")).businesses || [];
+    $("#storesList").innerHTML = list.length ? list.map((b) => {
+      const o = b.owners && b.owners[0];
+      return `<div class="store">
+        <div class="store-head">
+          ${avatar(b.name, b.id)}
+          <div style="flex:1; min-width:0">
+            <b>${esc(b.name)}</b>
+            <div class="sub">${o ? `Owner: ${String(o.name) !== String(o.tg_id) ? esc(o.name) + " · " : ""}<span class="mono">${o.tg_id}</span>` : `<span style="color:var(--warn)">⚠️ No owner</span>`}</div>
           </div>
-
-          <div style="background:var(--bg2); padding:10px; border-radius:8px; font-size:12.5px; margin-bottom:10px; line-height:1.5;">
-            <div>👤 <b>Applicant:</b> ${esc(r.user_name)} (ID: <code>${r.tg_id}</code>${r.username ? ` · @${esc(r.username)}` : ""})</div>
-            <div>📞 <b>Phone:</b> ${esc(r.phone || "Not provided")}</div>
-            ${r.cbe ? `<div>🏦 <b>CBE Account:</b> <code>${esc(r.cbe)}</code></div>` : ""}
-            ${r.telebirr ? `<div>📱 <b>telebirr:</b> <code>${esc(r.telebirr)}</code></div>` : ""}
-            ${r.names ? `<div>🏷️ <b>Legal Name:</b> ${esc(r.names)}</div>` : ""}
-            <div style="font-size:11px; color:var(--hint); margin-top:4px;">Submitted: ${esc(r.created_at?.slice(0, 16).replace("T", " "))}</div>
-          </div>
-
-          <div style="display:flex; gap:8px;">
-            <button class="small ok" data-bizreq-act="approve" data-reqid="${r.id}">✅ Approve Business Owner</button>
-            <button class="small bad" data-bizreq-act="reject" data-reqid="${r.id}">❌ Decline</button>
+          <span class="status-dot ${b.active ? "on" : "off"}">${b.active ? "● Open" : "○ Closed"}</span>
+        </div>
+        <div class="store-figs">
+          <div class="fig"><b class="num">${b.waiters_count}</b><span>Waiters</span></div>
+          <div class="fig"><b class="num">${b.payments_count}</b><span>Payments</span></div>
+          <div class="fig"><b class="num">${fmt(b.payments_total)}</b><span>${esc(b.currency || CURRENCY)} total</span></div>
+        </div>
+        <div class="btn-row">
+          ${b.active ? `<button class="btn sm soft" data-store-act="view" data-bid="${b.id}">📊 Sales</button>` : ""}
+          <button class="btn sm plain" data-store-act="edit" data-bid="${b.id}">✏️ Edit</button>
+          <button class="btn sm ${b.active ? "bad" : "ok"}" data-store-act="toggle" data-bid="${b.id}" data-active="${b.active ? 1 : 0}">
+            ${b.active ? "Close store" : "Reopen"}</button>
+        </div>
+        <div class="hidden" id="editBiz_${b.id}" style="margin-top:12px">
+          <div class="field"><label>Store name</label><input id="editName_${b.id}" value="${esc(b.name)}"></div>
+          <div class="field"><label>Owner's Telegram ID</label><input id="editOwner_${b.id}" inputmode="numeric" value="${o ? o.tg_id : ""}"></div>
+          <div class="btn-row">
+            <button class="btn sm" data-store-act="save" data-bid="${b.id}">Save</button>
+            <button class="btn sm plain" data-store-act="cancel" data-bid="${b.id}">Cancel</button>
           </div>
         </div>
-      `).join("");
-    } else {
-      container.innerHTML = `<div class="empty">No pending business owner applications right now.</div>`;
-    }
+      </div>`;
+    }).join("") : `<div class="empty"><span class="ic">🏪</span>No stores yet.<br>Tap <b>＋ Add owner</b> to register the first one.</div>`;
   } catch (err) {
-    if ($("#pendingBizRequestsList")) {
-      $("#pendingBizRequestsList").innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
-    }
+    $("#storesList").innerHTML = `<div class="empty">⚠️ ${esc(err.message)}</div>`;
   }
 }
 
-async function loadAllStores() {
-  try {
-    const res = await api("api/businesses");
-    const list = res.businesses || [];
-    $("#allStoresList").innerHTML = list.length ? list.map((b) => {
-      const owner = b.owners && b.owners[0];
-      const ownerText = owner ?
-        `<strong>${esc(owner.name)}</strong> (ID: <code>${owner.tg_id}</code>${owner.username ? ` · @${esc(owner.username)}` : ""})` :
-        `<span style="color:var(--warn)">⚠️ No Owner Assigned</span>`;
-      const curOwnerId = owner ? owner.tg_id : "";
-
-      return `
-        <div class="card" style="margin-bottom:12px; border:1px solid var(--bg2);">
-          <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">
-            <div>
-              <h3 style="margin:0; font-size:15px; font-weight:700;">${esc(b.name)} <span style="font-size:12px; font-weight:normal; color:var(--hint);">#${b.id}</span></h3>
-              <div style="font-size:12px; color:var(--hint); margin-top:2px;">
-                Code: <code>${esc(b.code)}</code> · Cashiers: <b>${b.waiters_count}</b> · Volume: <b>${money(b.payments_total)}</b> (${b.payments_count} tx)
-              </div>
-            </div>
-            <span class="badge ${b.active ? "b-verified" : "b-rejected"}">${b.active ? "ACTIVE" : "INACTIVE"}</span>
-          </div>
-
-          <div style="background:var(--bg2); padding:8px 10px; border-radius:8px; font-size:12.5px; margin-bottom:10px;">
-            <b>Assigned Owner:</b> ${ownerText}
-          </div>
-
-          <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <button class="small ghost" data-store-act="view" data-bid="${b.id}">👁️ View Sales Ledger</button>
-            <button class="small ghost" data-store-act="edit" data-bid="${b.id}">✏️ Edit / Change Owner</button>
-            <button class="small ${b.active ? "warn" : "ok"}" data-store-act="toggle" data-bid="${b.id}" data-active="${b.active}">
-              ${b.active ? "Deactivate" : "Activate"}
-            </button>
-          </div>
-
-          <div id="editBizForm_${b.id}" style="display:none; margin-top:10px; padding-top:10px; border-top:1px solid var(--bg2);">
-            <div class="form-group">
-              <label>Store Name</label>
-              <input type="text" id="editName_${b.id}" value="${esc(b.name)}">
-            </div>
-            <div class="form-group">
-              <label>Store Join Code</label>
-              <input type="text" id="editCode_${b.id}" value="${esc(b.code)}">
-            </div>
-            <div class="form-group">
-              <label>Assign Owner (Telegram ID or @Username)</label>
-              <input type="text" id="editOwner_${b.id}" value="${curOwnerId}" placeholder="e.g. 987654321 or @client_owner">
-            </div>
-            <div style="display:flex; gap:6px;">
-              <button class="small ok" data-store-act="save" data-bid="${b.id}">💾 Save Changes</button>
-              <button class="small ghost" data-store-act="cancel" data-bid="${b.id}">Cancel</button>
-            </div>
-          </div>
-        </div>
-      `;
-    }).join("") : `<div class="empty">No businesses registered yet. Use the tab above to onboard your first client!</div>`;
-  } catch (err) {
-    $("#allStoresList").innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
-  }
-}
-
-// -------------------- SALES & REPORTS --------------------
+// ------------------------------------------------------------------ sales
 async function loadReport() {
+  if (!state.activeBizId) {
+    $("#hero").innerHTML = `<div class="lbl">No stores yet</div>`;
+    return;
+  }
   try {
-    const query = new URLSearchParams({
-      business_id: state.activeBizId,
-      period_type: state.periodType,
-      period_value: state.periodValue
-    });
-    const d = await api(`api/report-data?${query.toString()}`);
+    const q = new URLSearchParams({business_id: state.activeBizId, period_type: state.periodType, period_value: state.periodValue});
+    const d = await api(`api/report-data?${q}`);
     state.data = d;
     state.periodValue = d.period_value;
     CURRENCY = d.currency || "ETB";
-
-    if (state.me.role !== "superadmin") {
-      $("#bizTitle").textContent = d.business.name;
+    if (!state.me.is_superadmin) {
+      $("#title").textContent = d.business.name;
+      $("#logo").textContent = (d.business.name || "T").trim()[0].toUpperCase();
     }
-    if ($("#dispBizCode")) {
-      $("#dispBizCode").textContent = d.business.code;
-    }
-    populatePeriodOptions(d.recent_periods, d.period_type, d.period_value);
-    
-    const isOwner = state.me && (state.me.is_superadmin || state.me.role === "owner");
-    $("#bankCheckSection").style.display = (isOwner && state.periodType === "day") ? "block" : "none";
-
+    fillPeriods(d.recent_periods, d.period_type, d.period_value);
+    const ownerView = state.me.is_superadmin || state.role === "owner";
+    $("#bankCheckSection").classList.toggle("hidden", !(ownerView && state.periodType === "day"));
     render();
-  } catch (err) {
-    alertMsg(err.message);
-  }
+  } catch (err) { alertMsg(err.message); }
 }
 
-function populatePeriodOptions(recents, type, currentVal) {
-  const sel = $("#periodValSelect");
-  let options = [];
-  if (type === "day") {
-    const days = (recents.days || []).map((x) => x.day);
-    if (!days.includes(currentVal)) days.unshift(currentVal);
-    days.sort().reverse();
-    const counts = Object.fromEntries((recents.days || []).map((x) => [x.day, x.count]));
-    options = days.map((day) => `<option value="${day}">${day} (${counts[day] || 0} tx)</option>`);
-  } else if (type === "month") {
-    const months = (recents.months || []).map((x) => x.month);
-    if (!months.includes(currentVal)) months.unshift(currentVal);
-    months.sort().reverse();
-    const counts = Object.fromEntries((recents.months || []).map((x) => [x.month, x.count]));
-    options = months.map((m) => `<option value="${m}">${m} (${counts[m] || 0} tx)</option>`);
-  } else {
-    const years = (recents.years || []).map((x) => x.year);
-    if (!years.includes(currentVal)) years.unshift(currentVal);
-    years.sort().reverse();
-    const counts = Object.fromEntries((recents.years || []).map((x) => [x.year, x.count]));
-    options = years.map((y) => `<option value="${y}">Year ${y} (${counts[y] || 0} tx)</option>`);
-  }
-  sel.innerHTML = options.join("");
-  sel.value = currentVal;
+function fillPeriods(recents, type, cur) {
+  const key = type === "day" ? "days" : type === "month" ? "months" : "years";
+  const field = type === "day" ? "day" : type === "month" ? "month" : "year";
+  const items = (recents[key] || []).map((x) => [x[field], x.count]);
+  if (!items.some(([v]) => v === cur)) items.push([cur, 0]);
+  items.sort((a, b) => (a[0] < b[0] ? 1 : -1));
+  $("#periodValSelect").innerHTML = items.map(([v, c]) =>
+    `<option value="${v}">${esc(prettyPeriod(type, v))}${c ? `  ·  ${c} payment${c === 1 ? "" : "s"}` : ""}</option>`).join("");
+  $("#periodValSelect").value = cur;
 }
 
 function render() {
-  const { summary: s, payments, period_type, period_value } = state.data;
-  const isWaiter = state.me && state.me.role === "waiter";
-  const pLabel = period_type === "year" ? `Year ${period_value}` :
-                 (period_type === "month" ? `Month ${period_value}` : period_value);
-  
-  $("#kpiHeading").textContent = isWaiter ? `My Sales Summary — ${pLabel}` : `Sales Summary — ${pLabel}`;
+  const { summary: s, payments } = state.data;
+  const waiter = state.role === "waiter";
 
-  if (isWaiter) {
-    $("#stats").innerHTML = `
-      <div class="stat big"><div class="v" style="color:var(--ok)">${money(s.verified.total)}</div><div class="l">✅ My Verified Sales · ${s.verified.count}</div></div>
-      <div class="stat"><div class="v">${money(s.pending.total)}</div><div class="l">⏳ Pending · ${s.pending.count}</div></div>
-      <div class="stat"><div class="v">${s.claimed.count}</div><div class="l">🔢 My Total Transactions</div></div>
-    `;
-  } else {
-    $("#stats").innerHTML = `
-      <div class="stat big"><div class="v">${money(s.claimed.total)}</div><div class="l">Claimed total · ${s.claimed.count} sales</div></div>
-      <div class="stat"><div class="v" style="color:var(--ok)">${money(s.verified.total)}</div><div class="l">✅ Verified real · ${s.verified.count}</div></div>
-      <div class="stat"><div class="v">${money(s.pending.total)}</div><div class="l">⏳ Pending review · ${s.pending.count}</div></div>
-      <div class="stat"><div class="v" style="color:var(--bad)">${money(s.rejected.total)}</div><div class="l">❌ Rejected · ${s.rejected.count}</div></div>
-      <div class="stat"><div class="v" style="color:var(--warn)">${s.duplicates.count}</div><div class="l">⚠️ Duplicate attempts</div></div>
-      <div class="stat"><div class="v">${money(s.bank_confirmed.total)}</div><div class="l">🏦 Bank confirmed · ${s.bank_confirmed.count}</div></div>
-      <div class="stat"><div class="v" style="color:var(--bad)">${s.problems.count}</div><div class="l">🚩 Problems flagged</div></div>
-      ${s.missing_amount || s.missing_ref ? `<div class="stat big"><div class="l" style="color:var(--warn)">❓ ${s.missing_amount} without amount · ${s.missing_ref} without code</div></div>` : ""}`;
-  }
+  // Hero: how much is confirmed real out of what was claimed
+  const claimed = s.claimed.total || 0, verified = s.verified.total || 0;
+  const pct = claimed > 0 ? Math.min(100, Math.round(verified / claimed * 100)) : 0;
+  $("#hero").innerHTML = `
+    <div class="lbl">${waiter ? "My verified sales" : "Verified sales"}</div>
+    <div class="big num">${fmt(verified)}<small>${esc(CURRENCY)}</small></div>
+    <div class="of num">of ${money(claimed)} sent · ${s.claimed.count} payment${s.claimed.count === 1 ? "" : "s"}</div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    <div class="hero-stats">
+      <div class="hs"><b class="num">${s.pending.count}</b><span>To review</span></div>
+      <div class="hs"><b class="num">${s.rejected.count}</b><span>Rejected</span></div>
+      <div class="hs"><b class="num">${waiter ? s.verified.count : s.problems.count}</b><span>${waiter ? "Verified" : "Problems"}</span></div>
+    </div>`;
 
-  if (!isWaiter && period_type === "day") {
+  // What needs attention
+  const att = [];
+  if (!waiter && s.problems.count) att.push(["bad", "🚩", `${s.problems.count} payment${s.problems.count === 1 ? "" : "s"} with problems`, "Wrong account, bank couldn't confirm, or edited photo", "problems"]);
+  if (!waiter && s.duplicates.count) att.push(["bad", "♻️", `${s.duplicates.count} duplicate receipt${s.duplicates.count === 1 ? "" : "s"}`, "The same receipt was sent more than once", "dup"]);
+  const toReview = payments.filter(FILTERS[1][2]).length;
+  if (!waiter && toReview) att.push(["", "⏳", `${toReview} payment${toReview === 1 ? "" : "s"} to review`, "Tap to verify or reject", "pending"]);
+  if (s.missing_amount || s.missing_ref) att.push(["", "❓", "Some payments are missing info", `${s.missing_amount} without amount · ${s.missing_ref} without code`, "missing"]);
+  $("#attention").innerHTML = att.map(([cls, ic, t, sub, f]) =>
+    `<button class="alert ${cls}" data-jump="${f}"><span class="ic">${ic}</span><div><b>${t}</b><span>${sub}</span></div><span class="go">›</span></button>`).join("");
+
+  // Bank statement match
+  if (!waiter && state.periodType === "day") {
     if (document.activeElement !== $("#bank")) $("#bank").value = s.bank_total ?? "";
     const diff = $("#diff");
-    if (s.difference == null) { diff.className = "diff"; diff.textContent = ""; }
-    else if (Math.abs(s.difference) < 0.01) { diff.className = "diff ok"; diff.textContent = "✅ Bank statement matches claimed total!"; }
-    else {
-      diff.className = "diff bad";
-      diff.textContent = (s.difference < 0 ? "🔴 Missing in bank: " : "🟡 Extra in bank: ") + money(Math.abs(s.difference));
-    }
+    if (s.difference == null) diff.innerHTML = "";
+    else if (Math.abs(s.difference) < 0.01) diff.innerHTML = `<div class="diff ok">✅ Matches the bank statement</div>`;
+    else diff.innerHTML = `<div class="diff bad">${s.difference < 0 ? "🔴 Missing from the bank:" : "🟡 Extra in the bank:"} ${money(Math.abs(s.difference))}</div>`;
   }
 
-  if (!isWaiter) {
-    $("#waiters").innerHTML = (s.by_waiter && s.by_waiter.length) ? s.by_waiter.map((w) =>
-      `<tr><td><strong>${esc(w.name)}</strong></td><td class="n">${w.count}</td><td class="n"><strong>${money(w.total)}</strong></td><td class="n" style="color:var(--ok)">${money(w.verified)}</td></tr>`).join("")
-      : `<tr><td colspan="4" class="empty">No cashier sales recorded</td></tr>`;
+  if (!waiter) renderBreakdown();
 
-    const custs = s.by_customer || [];
-    $("#customers").innerHTML = custs.length ? custs.map((c) =>
-      `<tr><td>${esc(c.name)}</td><td class="n">${c.count}</td><td class="n"><strong>${money(c.total)}</strong></td></tr>`).join("")
-      : `<tr><td colspan="3" class="empty">No customer names recorded</td></tr>`;
-
-    $("#banks").innerHTML = (s.by_bank && s.by_bank.length) ? s.by_bank.map((b) =>
-      `<tr><td><strong>${esc(b.bank)}</strong></td><td class="n">${b.count}</td><td class="n"><strong>${money(b.total)}</strong></td></tr>`).join("")
-      : `<tr><td colspan="3" class="empty">No bank breakdown</td></tr>`;
-  }
-
-  $("#chips").innerHTML = FILTERS.map(([key, label, fn]) =>
-    `<button class="chip ${state.filter === key ? "on" : ""}" data-filter="${key}">${label} ${payments.filter(fn).length}</button>`).join("");
-
-  const fn = FILTERS.find((f) => f[0] === state.filter)[2];
-  const q = state.q.toLowerCase();
+  // Chips and list
+  $("#chips").innerHTML = FILTERS.map(([key, label, fn]) => {
+    const n = payments.filter(fn).length;
+    if (key !== "all" && key !== state.filter && !n) return "";
+    return `<button class="chip ${state.filter === key ? "on" : ""}" data-filter="${key}">${label}<span class="c">${n}</span></button>`;
+  }).join("");
+  const fn = (FILTERS.find((f) => f[0] === state.filter) || FILTERS[0])[2];
+  const q = state.q.trim().toLowerCase();
   const rows = payments.filter(fn).filter((p) => !q ||
     [p.tx_ref, p.waiter, p.payer, p.bank, p.amount, p.id, p.raw_text].some((v) => String(v ?? "").toLowerCase().includes(q)))
     .slice().reverse();
-
-  $("#list").innerHTML = rows.length ? rows.map(card).join("") : `<div class="empty">No transactions found</div>`;
+  $("#list").innerHTML = rows.length ? rows.map(txCard).join("") :
+    `<div class="empty"><span class="ic">${payments.length ? "🔍" : "🧾"}</span>${payments.length ? "Nothing matches this filter." :
+      (waiter ? "No payments yet for this period.<br>Send a receipt photo to the bot to start." : "No payments for this period yet.")}</div>`;
 }
 
-function card(p) {
-  const isOwner = state.me && (state.me.is_superadmin || state.me.role === "owner");
-  const editing = state.editing === p.id;
-  const dup = p.duplicate_of ? `<span class="badge b-dup">DUP OF #${p.duplicate_of}</span> ` : "";
-  const who = p.waiter || "Cashier";
-  const payer = p.payer ? ` · from <b>${esc(p.payer)}</b>` : "";
-  const details = [p.receiver && `To: ${p.receiver}`, p.raw_text].filter(Boolean).join("\n");
+function renderBreakdown() {
+  const s = state.data.summary;
+  document.querySelectorAll("#bkTabs .chip").forEach((c) => c.classList.toggle("on", c.dataset.bk === state.bk));
+  const rows = state.bk === "waiter" ? (s.by_waiter || []).map((w) => [w.name || String(w.waiter_id), w.verified,
+                 `received · ${fmt(w.pending || 0)} waiting` + (w.rejected_count ? ` · 🚨 ${w.rejected_count} fraud` : "")])
+             : state.bk === "bank" ? (s.by_bank || []).map((b) => [b.bank, b.total, `${b.count} payment${b.count === 1 ? "" : "s"}`])
+             : (s.by_customer || []).map((c) => [c.name, c.total, `${c.count} payment${c.count === 1 ? "" : "s"}`]);
+  const max = Math.max(1, ...rows.map((r) => r[1] || 0));
+  $("#breakdown").innerHTML = rows.length ? rows.map(([name, total, sub]) => `
+    <div class="bk-row">
+      <div class="bk-top"><span><b>${esc(name || "Unknown")}</b> <span class="n">${esc(sub)}</span></span><b class="num">${money(total)}</b></div>
+      <div class="bk-bar"><i style="width:${Math.round((total || 0) / max * 100)}%"></i></div>
+    </div>`).join("") : `<div class="empty" style="padding:16px">Nothing to show for this period.</div>`;
+}
 
-  return `<div class="pay" data-id="${p.id}">
-    ${p.has_photo
-      ? `<img class="thumb" src="api/photo/${p.id}?auth=${encodeURIComponent(AUTH)}" data-photo loading="lazy" alt="Receipt">`
-      : `<div class="thumb">📄</div>`}
-    <div class="info">
-      <div class="l1">
-        <span class="ref ${p.tx_ref ? "" : "missing"}">${esc(p.tx_ref || "❓ NO CODE")}</span>
-        <span class="amt ${p.amount != null ? "" : "missing"}">${money(p.amount)}</span>
+function txCard(p) {
+  const owner = state.me.is_superadmin || state.role === "owner";
+  const editing = state.editing === p.id;
+  const open = state.open.has(p.id);
+  const checkCls = p.bank_check === "ok" ? "good" : (p.bank_check === "mismatch" || p.bank_check === "not_found") ? "bad" : "warn";
+  const details = [p.payer && `From: ${p.payer}`, p.receiver && `To: ${p.receiver}`, p.receiver_account && `Account: ${p.receiver_account}`,
+                   p.receipt_time && `Receipt time: ${p.receipt_time}`, p.raw_text].filter(Boolean).join("\n");
+
+  let actions = "";
+  if (owner && editing) {
+    actions = `<div class="edit-row">
+      <input data-f="tx_ref" value="${esc(p.tx_ref ?? "")}" placeholder="Transaction code">
+      <input data-f="amount" type="number" step="0.01" inputmode="decimal" value="${p.amount ?? ""}" placeholder="Amount">
+      <button class="btn sm" data-act="save">Save</button><button class="btn sm plain" data-act="cancel">Cancel</button>
+    </div>`;
+  } else if (owner) {
+    actions = `<div class="tx-actions">
+      ${p.status !== "verified" ? `<button class="btn sm ok" data-act="verified">✓ Verify</button>` : ""}
+      ${p.status !== "rejected" ? `<button class="btn sm bad" data-act="rejected">✗ Reject</button>` : ""}
+      <button class="btn sm plain" data-act="more">${open ? "Less" : "More ⋯"}</button>
+    </div>
+    ${open ? `<div class="more-box"><div class="tx-actions" style="margin-top:0">
+      ${p.status !== "pending" ? `<button class="btn sm plain" data-act="pending">↺ Back to review</button>` : ""}
+      ${p.duplicate_of && p.status === "pending" ? `<button class="btn sm plain" data-act="notdup">Not a duplicate</button>` : ""}
+      <button class="btn sm plain" data-act="edit">✎ Edit code / amount</button>
+      ${p.tx_ref || p.receipt_url ? `<button class="btn sm plain" data-act="check">🏦 Check with bank</button>` : ""}
+      ${p.receipt_url ? `<button class="btn sm plain" data-act="open" data-url="${esc(p.receipt_url)}">🔗 Bank receipt</button>` : ""}
+    </div>${details ? `<pre>${esc(details)}</pre>` : ""}</div>` : ""}`;
+  } else if (p.receipt_url) {
+    actions = `<div class="tx-actions"><button class="btn sm plain" data-act="open" data-url="${esc(p.receipt_url)}">🔗 Bank receipt</button></div>`;
+  }
+
+  return `<div class="tx" data-id="${p.id}">
+    ${p.has_photo ? `<img class="thumb" src="api/photo/${p.id}?auth=${encodeURIComponent(AUTH)}" data-photo loading="lazy" alt="Receipt">`
+                  : `<div class="thumb">🧾</div>`}
+    <div class="tx-body">
+      <div class="tx-l1">
+        <span class="tx-amt num ${p.amount != null ? "" : "missing"}">${p.amount != null ? money(p.amount) : "No amount"}</span>
+        <span class="pill ${p.duplicate_of && p.status === "pending" ? "dup" : p.status}">${p.duplicate_of && p.status === "pending" ? "♻️ Duplicate" : STATUS_LABEL[p.status] || esc(p.status)}</span>
       </div>
-      <div class="meta"><b>${esc(p.bank || "Bank")}</b> · by <b>${esc(who)}</b>${payer}</div>
-      <div class="meta">${esc(p.day)} ${esc(p.time)} · ${dup}<span class="badge b-${p.status}">${p.status}</span></div>
-      ${p.flags.map((f) => `<div class="note bad">🚩 ${esc(f)}</div>`).join("")}
-      ${p.bank_check_msg ? `<div class="note ${p.bank_check === "ok" ? "good" : (p.bank_check === "mismatch" || p.bank_check === "not_found") ? "bad" : ""}">${CHECK_ICONS[p.bank_check] || "ℹ️"} ${esc(p.bank_check_msg)}</div>` : ""}
-      ${p.note ? `<div class="note">ℹ️ ${esc(p.note)}</div>` : ""}
-      ${details && isOwner ? `<details><summary>Raw Details</summary><pre>${esc(details)}</pre></details>` : ""}
-      ${isOwner ? (editing ? `<div class="edit">
-          <input data-f="tx_ref" value="${esc(p.tx_ref ?? "")}" placeholder="Transaction code">
-          <input data-f="amount" type="number" step="0.01" inputmode="decimal" value="${p.amount ?? ""}" placeholder="Amount">
-          <button class="small" data-act="save">Save</button><button class="small ghost" data-act="cancel">Cancel</button>
-        </div>` : `<div class="actions">
-          ${p.status !== "verified" ? `<button class="small ok" data-act="verified">✓ Verify</button>` : ""}
-          ${p.status !== "rejected" ? `<button class="small bad" data-act="rejected">✗ Reject</button>` : ""}
-          ${p.status !== "pending" ? `<button class="small ghost" data-act="pending">↺ Undo</button>` : ""}
-          ${p.duplicate_of && p.status === "pending" ? `<button class="small ghost" data-act="notdup">Not a duplicate</button>` : ""}
-          <button class="small ghost" data-act="edit">✎ Edit</button>
-          ${p.tx_ref || p.receipt_url ? `<button class="small ghost" data-act="check">🏦 Check bank</button>` : ""}
-          ${p.receipt_url ? `<button class="small ghost" data-act="open" data-url="${esc(p.receipt_url)}">🔗 View receipt</button>` : ""}
-        </div>`) : (p.receipt_url ? `<div class="actions"><button class="small ghost" data-act="open" data-url="${esc(p.receipt_url)}">🔗 View receipt</button></div>` : "")}
+      <div class="tx-ref mono ${p.tx_ref ? "" : "missing"}">${esc(p.tx_ref || "No transaction code")}</div>
+      <div class="tx-meta">
+        <span>${esc(p.bank || "Bank")}</span>·<span>${esc(p.time)}</span>${owner ? `·<span>👤 ${esc(p.waiter)}</span>` : ""}${p.payer && owner ? `·<span>from ${esc(p.payer)}</span>` : ""}
+      </div>
+      ${p.flags.map((f) => `<div class="msg bad">🚩 ${esc(f)}</div>`).join("")}
+      ${p.bank_check_msg ? `<div class="msg ${checkCls}">${CHECK_ICONS[p.bank_check] || "ℹ️"} ${esc(p.bank_check_msg)}</div>` : ""}
+      ${p.note ? `<div class="msg">ℹ️ ${esc(p.note)}</div>` : ""}
+      ${actions}
     </div>
   </div>`;
 }
 
-// -------------------- ACCOUNTS & CASHIERS (OWNER ONLY) --------------------
-async function loadAccountsForm() {
+// ------------------------------------------------------------------ owner: accounts & waiters
+function fillAccounts() {
   if (!state.data) return;
-  const b = state.data.business;
-  const split = state.data.accounts_split || {};
+  const split = state.data.accounts_split || {}, b = state.data.business;
   $("#inpCbe").value = split.cbe || "";
   $("#inpTelebirr").value = split.telebirr || "";
   $("#inpNames").value = b.names || "";
-  $("#inpCode").value = b.code || "";
+  const mark = (el, ok) => { el.textContent = ok ? "✓ Set" : "Not set"; el.className = "acc-status " + (ok ? "set" : "unset"); };
+  mark($("#stCbe"), !!split.cbe); mark($("#stTb"), !!split.telebirr); mark($("#stNames"), !!b.names);
 }
 
-$("#formAccounts").addEventListener("submit", async (e) => {
-  e.preventDefault();
+async function loadWaiters() {
   try {
-    const body = {
-      cbe: $("#inpCbe").value.trim(),
-      telebirr: $("#inpTelebirr").value.trim(),
-      names: $("#inpNames").value.trim(),
-      code: $("#inpCode").value.trim(),
-    };
-    await api(`api/business/${state.activeBizId}/settings`, "PUT", body);
-    haptic("success");
-    alertMsg("✅ Payment accounts & fraud rules saved successfully!");
-    await loadReport();
-  } catch (err) { alertMsg(err.message); }
-});
-
-async function loadWaitersTab() {
-  try {
-    const res = await api(`api/business/${state.activeBizId}/waiters`);
-    const waiters = res.waiters || [];
-    const pending = waiters.filter((w) => !w.active);
-    const active = waiters.filter((w) => w.active);
-
-    const pCard = $("#pendingWaitersCard");
-    if (pending.length) {
-      pCard.style.display = "block";
-      $("#pendingWaitersList").innerHTML = pending.map((w) => `
-        <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--bg2);">
-          <div>
-            <strong>${esc(w.counter_name || w.user_name)}</strong> (ID: <code>${w.tg_id}</code>)
-            <div style="font-size:11.5px; color:var(--hint);">Requested: ${esc(w.joined_at?.slice(0, 10))}</div>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <button class="small ok" data-waiter-act="approve" data-wid="${w.tg_id}">Approve</button>
-            <button class="small bad" data-waiter-act="delete" data-wid="${w.tg_id}">Decline</button>
-          </div>
-        </div>
-      `).join("");
-    } else {
-      pCard.style.display = "none";
-    }
-
-    if (active.length) {
-      $("#registeredWaitersList").innerHTML = active.map((w) => `
-        <div style="display:flex; justify-content:space-between; align-items:center; padding:9px 0; border-bottom:1px solid var(--bg2);">
-          <div>
-            <span style="color:var(--ok)">●</span> <strong>${esc(w.counter_name || w.user_name)}</strong>
-            <div style="font-size:11.5px; color:var(--hint);">ID: <code>${w.tg_id}</code>${w.username ? ` · @${esc(w.username)}` : ""}</div>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <button class="small warn" data-waiter-act="deactivate" data-wid="${w.tg_id}">Deactivate</button>
-            <button class="small ghost" data-waiter-act="delete" data-wid="${w.tg_id}">Remove</button>
-          </div>
-        </div>
-      `).join("");
-    } else {
-      $("#registeredWaitersList").innerHTML = `<div class="empty">No registered cashiers yet. Register one above or share your store code!</div>`;
-    }
+    const list = ((await api(`api/business/${state.activeBizId}/waiters`)).waiters || []).filter((w) => w.active);
+    $("#waiterCount").textContent = list.length ? `${list.length}` : "";
+    $("#waitersList").innerHTML = list.length ? list.map((w) => `
+      <div class="person">
+        ${avatar(w.counter_name || w.user_name, w.tg_id)}
+        <div class="who"><b>${esc(w.counter_name || w.user_name)}</b><span class="sub mono">${w.tg_id}${w.username ? ` · @${esc(w.username)}` : ""}</span></div>
+        <button class="btn sm bad" data-waiter-del="${w.tg_id}" data-name="${esc(w.counter_name || w.user_name)}">Remove</button>
+      </div>`).join("") : `<div class="empty"><span class="ic">👥</span>No waiters yet. Add your first one above.</div>`;
   } catch (err) {
-    $("#registeredWaitersList").innerHTML = `<div class="empty" style="color:var(--bad);">${esc(err.message)}</div>`;
+    $("#waitersList").innerHTML = `<div class="empty">⚠️ ${esc(err.message)}</div>`;
   }
 }
 
-$("#formAddWaiter").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const inpId = $("#inpWaiterId").value.trim();
-  const inpName = $("#inpCounterName").value.trim();
-  try {
-    await api(`api/business/${state.activeBizId}/waiters`, "POST", { tg_id: inpId, counter_name: inpName });
-    haptic("success");
-    alertMsg("✅ Cashier registered successfully!");
-    $("#inpWaiterId").value = "";
-    $("#inpCounterName").value = "";
-    await loadWaitersTab();
-  } catch (err) { alertMsg(err.message); }
-});
-
-// -------------------- EVENT LISTENERS --------------------
+// ------------------------------------------------------------------ events
 document.addEventListener("click", async (e) => {
-  // Cashier approval/decline by Store Owner
-  const wBtn = e.target.closest("[data-waiter-act]");
-  if (wBtn) {
-    const act = wBtn.dataset.waiterAct;
-    const wid = wBtn.dataset.wid;
-    try {
-      wBtn.disabled = true;
-      if (act === "approve") {
-        await api(`api/business/${state.activeBizId}/waiters/${wid}`, "PATCH", { active: true });
-        haptic("success");
-      } else if (act === "deactivate") {
-        await api(`api/business/${state.activeBizId}/waiters/${wid}`, "PATCH", { active: false });
-        haptic("warning");
-      } else if (act === "delete") {
-        if (!await confirmMsg("Remove this cashier?")) { wBtn.disabled = false; return; }
-        await api(`api/business/${state.activeBizId}/waiters/${wid}`, "DELETE");
-        haptic("warning");
-      }
-      await loadWaitersTab();
-    } catch (err) { alertMsg(err.message); wBtn.disabled = false; }
+  if (e.target.closest("#copyId")) {
+    try { await navigator.clipboard.writeText(String(state.me.user_id)); toast("ID copied — paste it in a message"); }
+    catch (err) { toast("Press and hold the number to copy it"); }
+    return;
+  }
+  const nav = e.target.closest("[data-goto]");
+  if (nav) { go(nav.dataset.goto); return; }
+
+  const jump = e.target.closest("[data-jump]");
+  if (jump) { state.filter = jump.dataset.jump; render(); $("#list").closest(".card").scrollIntoView({behavior: "smooth"}); return; }
+
+  const bk = e.target.closest("[data-bk]");
+  if (bk) { state.bk = bk.dataset.bk; renderBreakdown(); return; }
+
+  const wDel = e.target.closest("[data-waiter-del]");
+  if (wDel) {
+    if (!await confirmMsg(`Remove ${wDel.dataset.name}? Their past payments are kept.`)) return;
+    await busy(wDel, async () => {
+      await api(`api/business/${state.activeBizId}/waiters/${wDel.dataset.waiterDel}`, "DELETE");
+      haptic("warning"); toast("Waiter removed");
+      await loadWaiters();
+    });
     return;
   }
 
-  // Business Request approval/decline by Bot Owner (Super Admin)
-  const brBtn = e.target.closest("[data-bizreq-act]");
-  if (brBtn) {
-    const act = brBtn.dataset.bizreqAct;
-    const reqId = brBtn.dataset.reqid;
-    try {
-      brBtn.disabled = true;
-      if (act === "approve") {
-        await api(`api/business-requests/${reqId}/approve`, "POST");
-        haptic("success");
-        alertMsg("✅ Business owner request approved! Store created and owner notified.");
-      } else {
-        await api(`api/business-requests/${reqId}/reject`, "POST");
-        haptic("warning");
-        alertMsg("Request declined.");
-      }
-      await loadPendingBizRequests();
-      await loadAllStores();
-      await loadPlatformStats();
-    } catch (err) { alertMsg(err.message); brBtn.disabled = false; }
-    return;
-  }
-
-  // Store Management (Bot Owner actions)
   const sBtn = e.target.closest("[data-store-act]");
   if (sBtn) {
-    const act = sBtn.dataset.storeAct;
-    const bid = Number(sBtn.dataset.bid);
+    const act = sBtn.dataset.storeAct, bid = Number(sBtn.dataset.bid);
+    const form = document.getElementById(`editBiz_${bid}`);
     if (act === "view") {
-      state.activeBizId = bid;
-      $("#bizSelect").value = bid;
-      switchTab("tabSales");
-      await loadReport();
+      state.activeBizId = bid; $("#bizSelect").value = bid; state.periodValue = "";
+      go("viewSales"); await loadReport();
     } else if (act === "edit") {
-      const formEl = document.getElementById(`editBizForm_${bid}`);
-      formEl.style.display = formEl.style.display === "none" ? "block" : "none";
+      form.classList.toggle("hidden");
     } else if (act === "cancel") {
-      document.getElementById(`editBizForm_${bid}`).style.display = "none";
+      form.classList.add("hidden");
     } else if (act === "save") {
-      const name = document.getElementById(`editName_${bid}`).value.trim();
-      const code = document.getElementById(`editCode_${bid}`).value.trim();
-      const owner_id = document.getElementById(`editOwner_${bid}`).value.trim();
-      try {
-        await api(`api/business/${bid}`, "PUT", { name, code, owner_id });
-        haptic("success");
-        alertMsg("✅ Business & owner updated successfully!");
-        await loadAllStores();
-      } catch (err) { alertMsg(err.message); }
+      await busy(sBtn, async () => {
+        await api(`api/business/${bid}`, "PUT", {
+          name: document.getElementById(`editName_${bid}`).value.trim(),
+          owner_id: document.getElementById(`editOwner_${bid}`).value.trim(),
+        });
+        haptic("success"); toast("Store updated");
+        await loadStores();
+      });
     } else if (act === "toggle") {
-      const curActive = sBtn.dataset.active === "1" || sBtn.dataset.active === "true";
-      try {
-        await api(`api/business/${bid}`, "PUT", { active: !curActive });
-        haptic("warning");
-        await loadAllStores();
-        await loadPlatformStats();
-      } catch (err) { alertMsg(err.message); }
+      const isOpen = sBtn.dataset.active === "1";
+      if (isOpen && !await confirmMsg("Close this store? The owner and waiters lose access. Records are kept.")) return;
+      await busy(sBtn, async () => {
+        await api(`api/business/${bid}`, "PUT", {active: !isOpen});
+        haptic("warning"); toast(isOpen ? "Store closed" : "Store reopened");
+        await Promise.all([loadStores(), loadPlatform()]);
+      });
     }
-    return;
   }
 });
 
-// Bot Owner Form Submit (Direct Onboard)
 $("#formNewBusiness").addEventListener("submit", async (e) => {
   e.preventDefault();
-  try {
-    const body = {
-      name: $("#inpNewBizName").value.trim(),
-      owner_id: $("#inpNewBizOwner").value.trim(),
-      code: $("#inpNewBizCode").value.trim(),
-      cbe: $("#inpNewBizCbe").value.trim(),
-      telebirr: $("#inpNewBizTb").value.trim(),
-      names: $("#inpNewBizNames").value.trim(),
-    };
-    const res = await api("api/businesses", "POST", body);
+  await busy(e.submitter || $("#formNewBusiness button"), async () => {
+    const res = await api("api/businesses", "POST", {
+      name: $("#inpNewBizName").value.trim(), owner_id: $("#inpNewBizOwner").value.trim(),
+      cbe: $("#inpNewBizCbe").value.trim(), telebirr: $("#inpNewBizTb").value.trim(), names: $("#inpNewBizNames").value.trim(),
+    });
     haptic("success");
-    alertMsg(`✅ Store '${res.business.name}' created and owner assigned!`);
-    $("#inpNewBizName").value = "";
-    $("#inpNewBizOwner").value = "";
-    $("#inpNewBizCode").value = "";
-    $("#inpNewBizCbe").value = "";
-    $("#inpNewBizTb").value = "";
-    $("#inpNewBizNames").value = "";
-    switchTab("tabBotStores");
-    await loadAllStores();
-    await loadPlatformStats();
-  } catch (err) { alertMsg(err.message); }
-});
-
-$("#btnGoOnboard").addEventListener("click", () => switchTab("tabBotOnboard"));
-
-document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-});
-
-document.querySelectorAll(".period-tab").forEach((tab) => {
-  tab.addEventListener("click", async () => {
-    document.querySelectorAll(".period-tab").forEach((t) => t.classList.remove("active"));
-    tab.classList.add("active");
-    state.periodType = tab.dataset.period;
-    state.periodValue = "";
-    await loadReport();
+    toast(`${res.business.name} added — the owner got a message`);
+    e.target.reset();
+    go("viewStores");
+    await Promise.all([loadStores(), loadPlatform()]);
   });
 });
 
+$("#formAccounts").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await busy(e.submitter || $("#formAccounts button"), async () => {
+    await api(`api/business/${state.activeBizId}/settings`, "PUT", {
+      cbe: $("#inpCbe").value.trim(), telebirr: $("#inpTelebirr").value.trim(), names: $("#inpNames").value.trim(),
+    });
+    haptic("success"); toast("Accounts saved");
+    await loadReport(); fillAccounts();
+  });
+});
+
+$("#formAddWaiter").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await busy(e.submitter || $("#formAddWaiter button"), async () => {
+    await api(`api/business/${state.activeBizId}/waiters`, "POST",
+              {tg_id: $("#inpWaiterId").value.trim(), counter_name: $("#inpCounterName").value.trim()});
+    haptic("success"); toast("Waiter added — they got a message");
+    e.target.reset();
+    await loadWaiters();
+  });
+});
+
+$("#periodTabs").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-period]");
+  if (!b || b.dataset.period === state.periodType) return;
+  document.querySelectorAll("#periodTabs .seg").forEach((t) => t.classList.toggle("active", t === b));
+  state.periodType = b.dataset.period; state.periodValue = "";
+  await loadReport();
+});
+$("#periodValSelect").addEventListener("change", async (e) => { state.periodValue = e.target.value; await loadReport(); });
 $("#bizSelect").addEventListener("change", async (e) => {
-  state.activeBizId = Number(e.target.value);
-  await loadReport();
-  if (state.me && state.me.role === "owner") {
-    await loadAccountsForm();
-    await loadWaitersTab();
-  }
-});
-
-$("#periodValSelect").addEventListener("change", async (e) => {
-  state.periodValue = e.target.value;
+  state.activeBizId = Number(e.target.value); state.periodValue = ""; state.filter = "all";
   await loadReport();
 });
-
 $("#chips").addEventListener("click", (e) => {
   const c = e.target.closest("[data-filter]");
-  if (!c) return;
-  state.filter = c.dataset.filter;
-  render();
+  if (c) { state.filter = c.dataset.filter; render(); }
 });
-
-$("#search").addEventListener("input", (e) => {
-  state.q = e.target.value;
-  render();
-});
+$("#search").addEventListener("input", (e) => { state.q = e.target.value; render(); });
 
 $("#refresh").addEventListener("click", async () => {
-  if (state.me.is_superadmin) {
-    await loadAllStores();
-    await loadPlatformStats();
-    await loadPendingBizRequests();
-  }
-  await loadReport();
-  if (state.me.role === "owner") {
-    await loadAccountsForm();
-    await loadWaitersTab();
-  }
-  haptic("light");
+  const b = $("#refresh"); b.classList.add("spin");
+  try {
+    const jobs = [loadReport()];
+    if (state.me.is_superadmin) jobs.push(loadStores(), loadPlatform());
+    if (state.role === "owner") jobs.push(loadWaiters());
+    await Promise.all(jobs);
+    if (state.role === "owner") fillAccounts();
+    haptic("success");
+  } finally { b.classList.remove("spin"); }
 });
 
 $("#viewer").addEventListener("click", () => { $("#viewer").style.display = "none"; });
 
 $("#saveBank").addEventListener("click", async () => {
-  try {
-    const s = await api(`api/day/${state.periodValue}/bank?business_id=${state.activeBizId}`, "PUT", {bank_total: $("#bank").value});
-    state.data.summary = s; render(); haptic("success");
-  } catch (err) { alertMsg(err.message); }
+  await busy($("#saveBank"), async () => {
+    state.data.summary = await api(`api/day/${state.periodValue}/bank?business_id=${state.activeBizId}`, "PUT", {bank_total: $("#bank").value});
+    render(); haptic("success");
+  });
 });
 
 $("#verifyAll").addEventListener("click", async () => {
-  if (!await confirmMsg("Mark all clean pending entries as verified?")) return;
-  try {
+  if (!await confirmMsg("Mark every clean payment that's waiting for review as verified? Flagged ones are skipped.")) return;
+  await busy($("#verifyAll"), async () => {
     const r = await api(`api/day/${state.periodValue}/verify-all?business_id=${state.activeBizId}`, "POST");
-    haptic("success");
-    alertMsg(`${r.updated} entries verified`);
+    haptic("success"); toast(`${r.updated} payment${r.updated === 1 ? "" : "s"} verified`);
     await loadReport();
-  } catch (err) { alertMsg(err.message); }
+  });
 });
 
 $("#btnPdf").addEventListener("click", () => {
-  const query = new URLSearchParams({
-    business_id: state.activeBizId,
-    period_type: state.periodType,
-    period_value: state.periodValue,
-    auth: AUTH
-  });
-  const url = `api/pdf?${query.toString()}`;
-  if (tg) tg.openLink(window.location.origin + "/" + url);
-  else window.location.href = url;
+  const url = `api/pdf?${new URLSearchParams({business_id: state.activeBizId, period_type: state.periodType, period_value: state.periodValue, auth: AUTH})}`;
+  if (tg) tg.openLink(window.location.origin + "/" + url); else window.location.href = url;
 });
 
 $("#export").addEventListener("click", async () => {
-  try {
+  await busy($("#export"), async () => {
     await api(`api/day/${state.periodValue}/export?business_id=${state.activeBizId}`, "POST");
-    alertMsg("CSV spreadsheet sent to your Telegram chat.");
-  } catch (err) { alertMsg(err.message); }
+    toast("Spreadsheet sent to your Telegram chat");
+  });
 });
 
 $("#list").addEventListener("click", async (e) => {
@@ -1241,32 +961,31 @@ $("#list").addEventListener("click", async (e) => {
   if (photo) { $("#viewer img").src = photo.src; $("#viewer").style.display = "flex"; return; }
   const btn = e.target.closest("[data-act]");
   if (!btn) return;
-  const el = btn.closest(".pay"), id = Number(el.dataset.id), act = btn.dataset.act;
-  try {
-    if (act === "edit") { state.editing = id; render(); return; }
-    if (act === "cancel") { state.editing = null; render(); return; }
-    if (act === "open") { tg ? tg.openLink(btn.dataset.url) : window.open(btn.dataset.url, "_blank"); return; }
-    btn.disabled = true;
+  const id = Number(btn.closest(".tx").dataset.id), act = btn.dataset.act;
+  if (act === "more") { state.open.has(id) ? state.open.delete(id) : state.open.add(id); render(); return; }
+  if (act === "edit") { state.editing = id; render(); return; }
+  if (act === "cancel") { state.editing = null; render(); return; }
+  if (act === "open") { tg ? tg.openLink(btn.dataset.url) : window.open(btn.dataset.url, "_blank"); return; }
+  await busy(btn, async () => {
     if (act === "check") {
-      btn.textContent = "🏦 Checking…";
-      const r = await api("api/payments/" + id + "/check", "POST");
+      btn.textContent = "Checking…";
+      const r = await api(`api/payments/${id}/check`, "POST");
       haptic(r.bank_check === "ok" ? "success" : "warning");
-      await loadReport();
-      return;
-    }
-    if (act === "save") {
+      toast(r.bank_check === "ok" ? "Bank confirmed ✓" : "Bank check finished — see the note");
+    } else if (act === "save") {
       const body = {};
-      el.querySelectorAll("[data-f]").forEach((i) => body[i.dataset.f] = i.value.trim());
-      await api("api/payments/" + id, "PATCH", body);
-      state.editing = null;
+      btn.closest(".tx").querySelectorAll("[data-f]").forEach((i) => body[i.dataset.f] = i.value.trim());
+      await api(`api/payments/${id}`, "PATCH", body);
+      state.editing = null; toast("Saved");
     } else if (act === "notdup") {
-      await api("api/payments/" + id, "PATCH", {clear_duplicate: true});
+      await api(`api/payments/${id}`, "PATCH", {clear_duplicate: true}); toast("Marked as not a duplicate");
     } else {
-      await api("api/payments/" + id, "PATCH", {status: act});
+      await api(`api/payments/${id}`, "PATCH", {status: act});
       haptic(act === "rejected" ? "warning" : "success");
+      toast(act === "verified" ? "Verified ✓" : act === "rejected" ? "Rejected" : "Moved back to review");
     }
     await loadReport();
-  } catch (err) { alertMsg(err.message); btn.disabled = false; }
+  });
 });
 
 init();

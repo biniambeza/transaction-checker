@@ -288,8 +288,10 @@ def analyze_image(path: str, caption: str = "") -> dict:
     caption_r = text_receipt(caption) if caption else banks.Receipt()
     if caption_r.amount and from_image.amount and abs(caption_r.amount - from_image.amount) > 0.009:
         result["notes"].append(
-            f"Waiter wrote {caption_r.amount:,.2f} but the receipt shows {from_image.amount:,.2f}.")
-    receipt = banks.Receipt(amount=caption_r.amount).merge(from_image).merge(caption_r)
+            f"Waiter wrote {caption_r.amount:,.2f} but the receipt shows {from_image.amount:,.2f} "
+            f"— using {from_image.amount:,.2f} from the receipt.")
+    # The amount on the receipt image is what counts; the caption only fills in what the image lacks.
+    receipt = from_image.merge(caption_r)
     if not receipt.bank:
         receipt.bank = banks.guess_bank_from_ref(receipt.ref)
     result["receipt"] = receipt

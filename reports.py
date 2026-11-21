@@ -25,13 +25,12 @@ def format_summary(s: dict) -> str:
     lines = [
         f"📊 <b>{html.escape(biz_name)} — {period_lbl}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"🧾 Total Transactions: <b>{s['count']}</b>",
-        f"💰 <b>Total Sales Claimed:</b> <b>{m(s['claimed']['total'])}</b> ({s['claimed']['count']} sales)",
-        f"✅ <b>Total Verified:</b> {m(s['verified']['total'])} ({s['verified']['count']})",
-        f"⏳ Pending Review: {m(s['pending']['total'])} ({s['pending']['count']})",
+        f"💰 <b>Received in your account: {m(s['verified']['total'])}</b> ({s['verified']['count']} payments)",
+        f"⏳ Waiting for check: {m(s['pending']['total'])} ({s['pending']['count']})",
+        f"🧾 Receipts sent: {s['count']}",
     ]
     if s["rejected"]["count"]:
-        lines.append(f"❌ Rejected / Invalid: {m(s['rejected']['total'])} ({s['rejected']['count']})")
+        lines.append(f"🚨 <b>Fraud / rejected (not counted):</b> {m(s['rejected']['total'])} ({s['rejected']['count']})")
     if s["bank_confirmed"]["count"]:
         lines.append(f"🏦 Bank Confirmed: {m(s['bank_confirmed']['total'])} ({s['bank_confirmed']['count']})")
     if s["problems"]["count"]:
@@ -53,10 +52,15 @@ def format_summary(s: dict) -> str:
             lines.append(f"• <b>{html.escape(b['bank'])}:</b> {m(b['total'])} ({b['count']} sales)")
 
     if s.get("by_waiter"):
-        lines.append("\n🛒 <b>By Cashier / Waiter:</b>")
+        lines.append("\n👥 <b>By waiter (money received):</b>")
         for w in s["by_waiter"]:
-            verif_str = f" (✅ {m(w['verified'])} verified)" if w["verified"] else ""
-            lines.append(f"• <b>{html.escape(w['name'])}:</b> {m(w['total'])} ({w['count']} sales{verif_str})")
+            extra = []
+            if w.get("pending"):
+                extra.append(f"⏳ {m(w['pending'])} waiting")
+            if w.get("rejected_count"):
+                extra.append(f"🚨 {w['rejected_count']} fraud/rejected")
+            lines.append(f"• <b>{html.escape(w['name'] or str(w['waiter_id']))}:</b> {m(w['verified'])}"
+                         + (f" · {' · '.join(extra)}" if extra else ""))
 
     if s.get("by_customer"):
         lines.append("\n👤 <b>Top Customers:</b>")

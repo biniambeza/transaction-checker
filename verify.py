@@ -25,6 +25,15 @@ def save_receipt_fields(pid: int, r: banks.Receipt, flags: list[str]) -> None:
     )
 
 
+def _merge_flags(existing: str | None, new: list[str]) -> str | None:
+    """Adds flags to the stored '; '-separated flags string, without duplicates."""
+    flags = [f.strip() for f in (existing or "").split(";") if f.strip()]
+    for f in new:
+        if f and f not in flags:
+            flags.append(f)
+    return "; ".join(flags) or None
+
+
 async def check_payment(pid: int) -> banks.BankCheck | None:
     """Looks the payment up at the bank, stores the result and auto-verifies when everything matches."""
     p = db.get_payment(pid)
@@ -40,6 +49,9 @@ async def check_payment(pid: int) -> banks.BankCheck | None:
     changes = {"bank_check": result.status, "bank_check_msg": result.message,
                "checked_at": config.now_utc().isoformat()}
     found = result.receipt
+    new_flags = list(result.warnings)
+    if found and banks.receiver_ok(found, accounts=accounts, names=names) is False:
+        new_flags.insert(0, banks.FRAUD_FLAG)
     if found:
         # The bank's own data is better than what we read from the screenshot.
         r_bank = banks.Receipt(bank=found.bank, ref=found.ref, payer=found.payer, receiver=found.receiver,
@@ -57,15 +69,24 @@ async def check_payment(pid: int) -> banks.BankCheck | None:
                 changes["duplicate_of"] = dup["id"]
                 p["duplicate_of"] = dup["id"]
                 if not same_biz:
-                    existing_f = (p.get("flags") or "")
-                    changes["flags"] = (existing_f + "; " if existing_f else "") + f"Reused receipt: already redeemed at another business (#{dup['id']})"
-    if result.status in ("mismatch", "not_found"):
+                    new_flags.append(f"Reused receipt: already redeemed at another business (#{dup['id']})")
+    flags = _merge_flags(p.get("flags"), new_flags)
+    if flags != (p.get("flags") or None):
+        changes["flags"] = flags
+    # Only a pending payment changes status: an owner's manual verify/reject is never overturned by a re-check.
+    pending = p["status"] == "pending"
+    if pending and result.status in ("mismatch", "not_found"):
+        # mismatch = wrong amount / receiver / ref, or failed status at the bank (an old date is only a warning)
         changes["status"] = "rejected"
         changes["reviewed_at"] = config.now_utc().isoformat()
-    elif (result.status == "ok" and config.AUTO_VERIFY and p["status"] == "pending"
-            and not p["duplicate_of"] and not p.get("flags")
-            and banks.receiver_ok(found or r, accounts=accounts, names=names) is not False):
-        changes["status"] = "verified"
-        changes["reviewed_at"] = config.now_utc().isoformat()
+    elif (pending and result.status == "ok" and config.AUTO_VERIFY
+            and not p["duplicate_of"] and not flags and not result.warnings):
+        # Money is only registered when we can see it reached the owner's saved account.
+        if banks.receiver_ok(found or r, accounts=accounts, names=names) is True:
+            changes["status"] = "verified"
+            changes["reviewed_at"] = config.now_utc().isoformat()
+        else:
+            changes["bank_check_msg"] = (result.message + " — but the receiver could not be matched to your "
+                                         "saved account; check it and tap Verify")
     db.update_payment(pid, **changes)
     return result

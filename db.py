@@ -105,7 +105,8 @@ CREATE INDEX IF NOT EXISTS ix_biz_req_user ON business_requests(tg_id);
 NEW_PAYMENT_COLUMNS = {
     "bank": "TEXT", "receipt_url": "TEXT", "payer": "TEXT", "receiver": "TEXT", "receiver_account": "TEXT",
     "receipt_time": "TEXT", "flags": "TEXT", "bank_check": "TEXT", "bank_check_msg": "TEXT", "checked_at": "TEXT",
-    "business_id": "INTEGER", "month": "TEXT", "year": "TEXT",
+    "business_id": "INTEGER", "month": "TEXT", "year": "TEXT", "deleted_at": "TEXT",
+    "photo_file_id": "TEXT",  # Telegram's id for the photo: lets us fetch it again if the disk was wiped
 }
 NEW_USER_COLUMNS = {
     "active_business_id": "INTEGER", "is_superadmin": "INTEGER NOT NULL DEFAULT 0",
@@ -159,6 +160,31 @@ def init() -> None:
     ensure_default_business()
 
 
+def snapshot_bytes() -> bytes:
+    """A consistent copy of the whole database as bytes (safe while the bot is running)."""
+    dst = sqlite3.connect(":memory:")
+    try:
+        with _lock:
+            _conn.backup(dst)
+        return dst.serialize()
+    finally:
+        dst.close()
+
+
+def close() -> None:
+    global _conn
+    if _conn is not None:
+        with _lock:
+            _conn.close()
+            _conn = None
+
+
+def photo_file_id(photo_path: str) -> str | None:
+    row = _one("SELECT photo_file_id FROM payments WHERE photo_path=? AND photo_file_id IS NOT NULL LIMIT 1",
+               (photo_path,))
+    return row["photo_file_id"] if row else None
+
+
 def _query(sql: str, params=()) -> list[dict]:
     with _lock:
         return [dict(r) for r in _conn.execute(sql, params).fetchall()]
@@ -176,12 +202,18 @@ def _exec(sql: str, params=()) -> int:
         return cur.lastrowid
 
 
+def _exec_count(sql: str, params=()) -> int:
+    """Like _exec but returns the number of affected rows."""
+    with _lock:
+        cur = _conn.execute(sql, params)
+        _conn.commit()
+        return cur.rowcount
+
+
 # ---------------------------------------------------------------- superadmin & businesses
 def is_superadmin(tg_id: int) -> bool:
-    if tg_id in config.OWNER_IDS:
-        return True
-    u = get_user(tg_id)
-    return bool(u and u.get("is_superadmin"))
+    """The admin (platform owner) is whoever is listed in OWNER_IDS in .env."""
+    return tg_id in config.OWNER_IDS
 
 
 def create_business(name: str, code: str | None = None, accounts: str = "", names: str = "",
@@ -277,7 +309,8 @@ def list_all_businesses_with_details() -> list[dict]:
         b["owners"] = get_business_owners(b["id"])
         w_cnt = _one("SELECT count(*) as c FROM business_waiters WHERE business_id=? AND active=1", (b["id"],))
         b["waiters_count"] = w_cnt["c"] if w_cnt else 0
-        tx_stat = _one("SELECT count(*) as cnt, coalesce(sum(amount), 0) as tot FROM payments WHERE business_id=?", (b["id"],))
+        tx_stat = _one("SELECT count(*) as cnt, coalesce(sum(amount), 0) as tot FROM payments "
+                         "WHERE business_id=? AND deleted_at IS NULL", (b["id"],))
         b["payments_count"] = tx_stat["cnt"] if tx_stat else 0
         b["payments_total"] = tx_stat["tot"] if tx_stat else 0.0
     return businesses
@@ -288,7 +321,8 @@ def get_platform_stats() -> dict:
     total_biz = _one("SELECT count(*) as c FROM businesses")["c"]
     active_biz = _one("SELECT count(*) as c FROM businesses WHERE active=1")["c"]
     total_waiters = _one("SELECT count(DISTINCT tg_id) as c FROM business_waiters WHERE active=1")["c"]
-    total_tx = _one("SELECT count(*) as c, coalesce(sum(amount), 0) as s FROM payments WHERE status='verified'")
+    total_tx = _one("SELECT count(*) as c, coalesce(sum(amount), 0) as s FROM payments "
+                    "WHERE status='verified' AND deleted_at IS NULL")
     return {
         "total_businesses": total_biz,
         "active_businesses": active_biz,
@@ -299,77 +333,9 @@ def get_platform_stats() -> dict:
 
 
 def get_user_owned_businesses(tg_id: int) -> list[dict]:
-    if is_superadmin(tg_id):
-        return list_businesses()
     return _query("""SELECT b.* FROM businesses b
                      JOIN business_owners bo ON bo.business_id = b.id
                      WHERE bo.tg_id=? AND b.active=1 ORDER BY b.name""", (tg_id,))
-
-
-# ---------------------------------------------------------------- business owner registration requests
-def create_business_request(tg_id: int, user_name: str, username: str | None,
-                            business_name: str, category: str = "", phone: str = "",
-                            code: str = "", cbe: str = "", telebirr: str = "", names: str = "") -> int:
-    return _exec("""INSERT INTO business_requests
-                    (tg_id, user_name, username, business_name, category, phone, code, cbe, telebirr, names, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                 (tg_id, user_name, username, business_name.strip(), category.strip(), phone.strip(),
-                  code.strip().lower(), cbe.strip(), telebirr.strip(), names.strip(), config.now_utc().isoformat()))
-
-
-def get_business_request(req_id: int) -> dict | None:
-    return _one("SELECT * FROM business_requests WHERE id=?", (req_id,))
-
-
-def get_user_pending_business_request(tg_id: int) -> dict | None:
-    return _one("SELECT * FROM business_requests WHERE tg_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (tg_id,))
-
-
-def list_pending_business_requests() -> list[dict]:
-    return _query("SELECT * FROM business_requests WHERE status='pending' ORDER BY id DESC")
-
-
-def list_all_business_requests() -> list[dict]:
-    return _query("SELECT * FROM business_requests ORDER BY id DESC")
-
-
-def approve_business_request(req_id: int, admin_tg_id: int) -> dict | None:
-    req = get_business_request(req_id)
-    if not req or req["status"] != "pending":
-        return None
-    # Combine CBE & telebirr accounts
-    cbe_clean = re.sub(r"\D", "", req["cbe"] or "")
-    tb_clean = re.sub(r"\D", "", req["telebirr"] or "")
-    accounts = ",".join(x for x in (cbe_clean, tb_clean) if x)
-
-    # Create the business
-    bid = create_business(
-        name=req["business_name"],
-        code=req["code"] or None,
-        accounts=accounts,
-        names=req["names"] or ""
-    )
-    # Assign the requester as owner
-    add_business_owner(bid, req["tg_id"])
-    upsert_user(req["tg_id"], req["user_name"] or str(req["tg_id"]), req["username"], "owner")
-    set_user_active_business(req["tg_id"], bid)
-
-    # Update request status
-    now = config.now_utc().isoformat()
-    _exec("UPDATE business_requests SET status='approved', reviewed_at=?, reviewed_by=? WHERE id=?", (now, admin_tg_id, req_id))
-
-    biz = get_business(bid)
-    req["business"] = biz
-    return req
-
-
-def reject_business_request(req_id: int, admin_tg_id: int) -> dict | None:
-    req = get_business_request(req_id)
-    if not req or req["status"] != "pending":
-        return None
-    now = config.now_utc().isoformat()
-    _exec("UPDATE business_requests SET status='rejected', reviewed_at=?, reviewed_by=? WHERE id=?", (now, admin_tg_id, req_id))
-    return req
 
 
 # ---------------------------------------------------------------- waiters per business
@@ -386,13 +352,6 @@ def add_waiter_to_business(business_id: int, tg_id: int, counter_name: str | Non
 def is_waiter_active_in_business(business_id: int, tg_id: int) -> bool:
     row = _one("SELECT active FROM business_waiters WHERE business_id=? AND tg_id=?", (business_id, tg_id))
     return bool(row and row["active"] == 1)
-
-
-def get_pending_waiters_for_business(business_id: int) -> list[dict]:
-    return _query("""SELECT bw.*, COALESCE(u.name, CAST(bw.tg_id AS TEXT)) AS user_name, u.username
-                     FROM business_waiters bw
-                     LEFT JOIN users u ON u.tg_id = bw.tg_id
-                     WHERE bw.business_id=? AND bw.active=0 ORDER BY bw.joined_at DESC""", (business_id,))
 
 
 def set_user_active_business(tg_id: int, business_id: int) -> None:
@@ -415,19 +374,34 @@ def get_waiters_for_business(business_id: int) -> list[dict]:
 
 
 def set_business_waiter_active(business_id: int, tg_id: int, active: bool) -> bool:
-    _exec("UPDATE business_waiters SET active=? WHERE business_id=? AND tg_id=?", (1 if active else 0, business_id, tg_id))
-    return True
+    n = _exec_count("UPDATE business_waiters SET active=? WHERE business_id=? AND tg_id=?",
+                    (1 if active else 0, business_id, tg_id))
+    return n > 0
 
 
 def remove_waiter_from_business(business_id: int, tg_id: int) -> bool:
-    _exec("DELETE FROM business_waiters WHERE business_id=? AND tg_id=?", (business_id, tg_id))
-    return True
+    return _exec_count("DELETE FROM business_waiters WHERE business_id=? AND tg_id=?", (business_id, tg_id)) > 0
+
+
+def get_owner_business(tg_id: int) -> dict | None:
+    """The one active store this person owns, or None."""
+    rows = get_user_owned_businesses(tg_id)
+    return rows[0] if rows else None
+
+
+def get_waiter_business(tg_id: int) -> dict | None:
+    """The one active store this person is a waiter at, or None."""
+    rows = get_waiter_businesses(tg_id)
+    return rows[0] if rows else None
 
 
 # ---------------------------------------------------------------- default business migration
 def ensure_default_business() -> None:
+    """Upgrades a pre-multi-store database. A fresh, empty database gets no store."""
     row = _one("SELECT id FROM businesses LIMIT 1")
-    if not row:
+    legacy = _one("SELECT 1 FROM payments WHERE business_id IS NULL LIMIT 1") or \
+        _one("SELECT 1 FROM users WHERE role='waiter' LIMIT 1")
+    if not row and legacy:
         accounts = ",".join(config.MY_ACCOUNTS)
         names = ",".join(config.MY_NAMES)
         bid = _exec(
@@ -456,7 +430,8 @@ def upsert_user(tg_id: int, name: str, username: str | None, role: str) -> None:
     _exec(
         """INSERT INTO users (tg_id, name, username, role, active, is_superadmin, joined_at) VALUES (?,?,?,?,1,?,?)
            ON CONFLICT(tg_id) DO UPDATE SET name=excluded.name, username=excluded.username,
-                                            role=excluded.role, active=1""",
+                                            role=CASE WHEN users.role='owner' THEN 'owner' ELSE excluded.role END,
+                                            active=1""",
         (tg_id, name, username, role, is_admin, config.now_utc().isoformat()),
     )
 
@@ -508,19 +483,32 @@ def get_payment(pid: int) -> dict | None:
 
 
 def payment_by_reply(chat_id: int, msg_id: int) -> dict | None:
-    return _one(f"{_PAYMENT_SELECT} WHERE p.chat_id=? AND p.reply_msg_id=?", (chat_id, msg_id))
+    return _one(f"{_PAYMENT_SELECT} WHERE p.chat_id=? AND p.reply_msg_id=? AND p.deleted_at IS NULL", (chat_id, msg_id))
 
 
 def last_payment(waiter_id: int, business_id: int | None = None) -> dict | None:
     if business_id is not None:
-        return _one(f"{_PAYMENT_SELECT} WHERE p.waiter_id=? AND p.business_id=? ORDER BY p.id DESC LIMIT 1",
-                    (waiter_id, business_id))
-    return _one(f"{_PAYMENT_SELECT} WHERE p.waiter_id=? ORDER BY p.id DESC LIMIT 1", (waiter_id,))
+        return _one(f"{_PAYMENT_SELECT} WHERE p.waiter_id=? AND p.business_id=? AND p.deleted_at IS NULL "
+                    "ORDER BY p.id DESC LIMIT 1", (waiter_id, business_id))
+    return _one(f"{_PAYMENT_SELECT} WHERE p.waiter_id=? AND p.deleted_at IS NULL ORDER BY p.id DESC LIMIT 1",
+                (waiter_id,))
 
 
 def delete_payment(pid: int) -> None:
+    """HARD delete. Not used by any user-facing flow (destroys evidence) - prefer soft_delete_payment."""
     _exec("DELETE FROM payments WHERE id=?", (pid,))
     _exec("UPDATE payments SET duplicate_of=NULL WHERE duplicate_of=?", (pid,))
+
+
+def soft_delete_payment(pid: int) -> bool:
+    """Marks a payment deleted (kept for audit, photo kept). Excluded from all listings/totals."""
+    n = _exec_count("UPDATE payments SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
+                    (config.now_utc().isoformat(), pid))
+    return n > 0
+
+
+def has_duplicates_pointing_to(pid: int) -> bool:
+    return bool(_one("SELECT 1 FROM payments WHERE duplicate_of=? AND deleted_at IS NULL LIMIT 1", (pid,)))
 
 
 def find_duplicate(tx_ref: str, exclude_id: int, business_id: int | None = None) -> tuple[dict | None, bool]:
@@ -528,7 +516,7 @@ def find_duplicate(tx_ref: str, exclude_id: int, business_id: int | None = None)
     if not tx_ref:
         return None, False
     row = _one(
-        f"{_PAYMENT_SELECT} WHERE p.tx_ref=? AND p.id<>? AND p.status<>'rejected' ORDER BY p.id LIMIT 1",
+        f"{_PAYMENT_SELECT} WHERE p.tx_ref=? AND p.id<>? AND p.status<>'rejected' AND p.deleted_at IS NULL ORDER BY p.id LIMIT 1",
         (tx_ref, exclude_id),
     )
     if not row:
@@ -542,7 +530,7 @@ def find_duplicate_url(url: str, exclude_id: int, business_id: int | None = None
     if not url:
         return None, False
     row = _one(
-        f"{_PAYMENT_SELECT} WHERE p.receipt_url=? AND p.id<>? AND p.status<>'rejected' ORDER BY p.id LIMIT 1",
+        f"{_PAYMENT_SELECT} WHERE p.receipt_url=? AND p.id<>? AND p.status<>'rejected' AND p.deleted_at IS NULL ORDER BY p.id LIMIT 1",
         (url, exclude_id),
     )
     if not row:
@@ -553,7 +541,7 @@ def find_duplicate_url(url: str, exclude_id: int, business_id: int | None = None
 
 def payments_for_period(business_id: int | None, period_type: str = "day", period_value: str = "",
                         waiter_id: int | None = None) -> list[dict]:
-    where = []
+    where = ["p.deleted_at IS NULL"]
     params = []
     if business_id is not None:
         where.append("p.business_id = ?")
@@ -571,7 +559,7 @@ def payments_for_period(business_id: int | None, period_type: str = "day", perio
         where.append("p.waiter_id = ?")
         params.append(waiter_id)
 
-    w_str = ("WHERE " + " AND ".join(where)) if where else ""
+    w_str = "WHERE " + " AND ".join(where)
     return _query(f"{_PAYMENT_SELECT} {w_str} ORDER BY p.id", tuple(params))
 
 
@@ -581,7 +569,7 @@ def payments_for_day(day: str, waiter_id: int | None = None, business_id: int | 
 
 def verify_all_pending(day: str, business_id: int | None = None) -> int:
     with _lock:
-        where = ["day=?", "status='pending'", "duplicate_of IS NULL", "amount IS NOT NULL",
+        where = ["day=?", "status='pending'", "deleted_at IS NULL", "duplicate_of IS NULL", "amount IS NOT NULL",
                  "flags IS NULL", "COALESCE(bank_check, '') NOT IN ('mismatch', 'not_found')"]
         params = [config.now_utc().isoformat(), day]
         if business_id is not None:
@@ -595,23 +583,23 @@ def verify_all_pending(day: str, business_id: int | None = None) -> int:
 
 def recent_days(business_id: int | None = None, limit: int = 90) -> list[dict]:
     if business_id is not None:
-        return _query("SELECT day, COUNT(*) AS count FROM payments WHERE business_id=? GROUP BY day ORDER BY day DESC LIMIT ?",
+        return _query("SELECT day, COUNT(*) AS count FROM payments WHERE business_id=? AND deleted_at IS NULL GROUP BY day ORDER BY day DESC LIMIT ?",
                       (business_id, limit))
-    return _query("SELECT day, COUNT(*) AS count FROM payments GROUP BY day ORDER BY day DESC LIMIT ?", (limit,))
+    return _query("SELECT day, COUNT(*) AS count FROM payments WHERE deleted_at IS NULL GROUP BY day ORDER BY day DESC LIMIT ?", (limit,))
 
 
 def recent_months(business_id: int | None = None, limit: int = 24) -> list[dict]:
     if business_id is not None:
-        return _query("SELECT month, COUNT(*) AS count FROM payments WHERE business_id=? GROUP BY month ORDER BY month DESC LIMIT ?",
+        return _query("SELECT month, COUNT(*) AS count FROM payments WHERE business_id=? AND deleted_at IS NULL GROUP BY month ORDER BY month DESC LIMIT ?",
                       (business_id, limit))
-    return _query("SELECT month, COUNT(*) AS count FROM payments GROUP BY month ORDER BY month DESC LIMIT ?", (limit,))
+    return _query("SELECT month, COUNT(*) AS count FROM payments WHERE deleted_at IS NULL GROUP BY month ORDER BY month DESC LIMIT ?", (limit,))
 
 
 def recent_years(business_id: int | None = None, limit: int = 10) -> list[dict]:
     if business_id is not None:
-        return _query("SELECT year, COUNT(*) AS count FROM payments WHERE business_id=? GROUP BY year ORDER BY year DESC LIMIT ?",
+        return _query("SELECT year, COUNT(*) AS count FROM payments WHERE business_id=? AND deleted_at IS NULL GROUP BY year ORDER BY year DESC LIMIT ?",
                       (business_id, limit))
-    return _query("SELECT year, COUNT(*) AS count FROM payments GROUP BY year ORDER BY year DESC LIMIT ?", (limit,))
+    return _query("SELECT year, COUNT(*) AS count FROM payments WHERE deleted_at IS NULL GROUP BY year ORDER BY year DESC LIMIT ?", (limit,))
 
 
 # ---------------------------------------------------------------- reconciliation
@@ -658,14 +646,25 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
     by_bank: dict[str, dict] = {}
     by_payer: dict[str, dict] = {}
 
-    for r in counted:
+    for r in rows:  # every waiter who sent something, including only-rejected (fraud) ones
         w = by_waiter.setdefault(r["waiter_id"], {"waiter_id": r["waiter_id"], "name": r["waiter_name"],
-                                                  "count": 0, "total": 0.0, "verified": 0.0})
+                                                  "count": 0, "total": 0.0, "verified": 0.0, "pending": 0.0,
+                                                  "rejected": 0.0, "rejected_count": 0})
+        amt = r["amount"] or 0
+        if r["status"] == "rejected":
+            w["rejected_count"] += 1
+            w["rejected"] = round(w["rejected"] + amt, 2)
+            continue
+        if is_excluded(r):
+            continue
         w["count"] += 1
-        w["total"] = round(w["total"] + (r["amount"] or 0), 2)
+        w["total"] = round(w["total"] + amt, 2)
         if r["status"] == "verified":
-            w["verified"] = round(w["verified"] + (r["amount"] or 0), 2)
+            w["verified"] = round(w["verified"] + amt, 2)
+        else:
+            w["pending"] = round(w["pending"] + amt, 2)
 
+    for r in counted:
         b = r.get("bank") or "Other"
         bk = by_bank.setdefault(b, {"bank": b, "count": 0, "total": 0.0, "verified": 0.0})
         bk["count"] += 1
@@ -701,7 +700,7 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
         "bank_confirmed": agg(lambda r: r.get("bank_check") == "ok" and r["status"] != "rejected"),
         "bank_total": bank_total,
         "difference": None if bank_total is None else round(bank_total - claimed["total"], 2),
-        "by_waiter": sorted(by_waiter.values(), key=lambda w: -w["total"]),
+        "by_waiter": sorted(by_waiter.values(), key=lambda w: (-w["verified"], -w["total"])),
         "by_bank": sorted(by_bank.values(), key=lambda b: -b["total"]),
         "by_customer": sorted(by_payer.values(), key=lambda p: -p["total"])[:20],
     }

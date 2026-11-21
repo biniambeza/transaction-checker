@@ -5,7 +5,6 @@ import html
 from datetime import datetime
 
 import config
-from playwright.async_api import async_playwright
 
 H = html.escape
 
@@ -22,7 +21,7 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
     for w in summary.get("by_waiter", []):
         waiter_rows += f"""
         <tr>
-            <td><strong>{H(w['name'])}</strong></td>
+            <td><strong>{H(w['name'] or str(w['waiter_id']))}</strong></td>
             <td style="text-align:center;">{w['count']}</td>
             <td style="text-align:right;"><strong>{m(w['total'])}</strong></td>
             <td style="text-align:right; color:#2e9e5b;">{m(w['verified'])}</td>
@@ -329,16 +328,27 @@ def build_report_html(business: dict, summary: dict, payments: list[dict], perio
 
 
 async def generate_pdf(business: dict, summary: dict, payments: list[dict], period_title: str) -> bytes:
+    # Playwright is optional (like in receipt_browser): import lazily so the bot still
+    # starts without it; only PDF generation needs it.
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        raise RuntimeError(
+            "PDF reports need Playwright: run start.bat or "
+            "`pip install playwright && python -m playwright install chromium`"
+        ) from e
+
     html_content = build_report_html(business, summary, payments, period_title)
     async with async_playwright() as p:
         browser = await p.chromium.launch()
-        page = await browser.new_page()
-        await page.set_content(html_content, wait_until="load")
-        pdf_bytes = await page.pdf(
-            format="A4",
-            print_background=True,
-            margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"},
-        )
-        await browser.close()
-        return pdf_bytes
+        try:
+            page = await browser.new_page()
+            await page.set_content(html_content, wait_until="load")
+            return await page.pdf(
+                format="A4",
+                print_background=True,
+                margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"},
+            )
+        finally:
+            await browser.close()
 

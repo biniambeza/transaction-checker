@@ -24,6 +24,8 @@ except ImportError:  # pragma: no cover
     AVAILABLE = False
 
 DEBUG_DIR = config.DATA_DIR / "debug"
+DEBUG_KEEP = 200            # newest debug pages kept (they contain customers' receipt details)
+MAX_PAGES = config.BROWSER_PAGES   # receipt pages open at the same time
 LOADING_MARKERS = ("loading receipt", "loading...", "loading…")
 MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36")
@@ -31,6 +33,7 @@ MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
 _pw = None
 _browser = None
 _lock = asyncio.Lock()
+_pages = asyncio.Semaphore(MAX_PAGES)
 
 
 @dataclass
@@ -61,6 +64,13 @@ async def open_page(url: str) -> PageResult:
     """Loads the page, waits for the receipt to appear, returns its text and any JSON/PDF it fetched."""
     if not AVAILABLE:
         raise RuntimeError("Playwright is not installed")
+    async with _pages:
+        result = await _open_page(url)
+    _save_debug(result)
+    return result
+
+
+async def _open_page(url: str) -> PageResult:
     timeout_ms = config.BANK_TIMEOUT * 1000
     browser = await _get_browser()
     context = await browser.new_context(ignore_https_errors=True, user_agent=MOBILE_UA,
@@ -102,7 +112,6 @@ async def open_page(url: str) -> PageResult:
             await asyncio.gather(*pending, return_exceptions=True)
     finally:
         await context.close()
-    _save_debug(result)
     return result
 
 
@@ -116,8 +125,19 @@ def _save_debug(result: PageResult) -> None:
             for p in result.json_payloads:
                 f.write(f"\n=== JSON from {p['url']} ===\n{json.dumps(p['data'], ensure_ascii=False, indent=2)[:20000]}\n")
             f.write(f"\n=== PDFs downloaded: {len(result.pdfs)} ===\n")
+        _prune_debug()
     except OSError as e:
         log.debug("Could not save debug page: %s", e)
+
+
+def _prune_debug() -> None:
+    """Deletes the oldest debug pages beyond DEBUG_KEEP."""
+    files = sorted((f for f in DEBUG_DIR.glob("*.txt") if f.is_file()), key=lambda f: f.stat().st_mtime, reverse=True)
+    for old in files[DEBUG_KEEP:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
 
 
 async def close() -> None:
