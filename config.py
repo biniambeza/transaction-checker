@@ -43,6 +43,8 @@ _m = re.fullmatch(r"-*\s*(\d+)", _backup_chat)
 # Channel IDs are always negative (-100…): forgive a missing or doubled minus sign.
 BACKUP_CHAT_ID = f"-{_m.group(1)}" if _m else _backup_chat
 BACKUP_EVERY_SECONDS = int(os.getenv("BACKUP_EVERY_SECONDS", "120"))
+# On Render: visit our own address this often so the free plan doesn't put the bot to sleep (0 = off).
+KEEP_AWAKE_SECONDS = int(os.getenv("KEEP_AWAKE_SECONDS", "600"))
 # Receipt pages the hidden browser may open at once (each uses memory; Render free has 512 MB).
 BROWSER_PAGES = int(os.getenv("BROWSER_PAGES", "").strip() or ("1" if ON_RENDER else "3"))
 TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", os.getenv("HTTPS_PROXY", "")).strip()
@@ -77,6 +79,14 @@ CHEKI_ENABLED = os.getenv("CHEKI", "1") == "1"
 CHEKI_URL = os.getenv("CHEKI_URL", "https://cheki.et").strip()
 CHEKI_TIMEOUT = int(os.getenv("CHEKI_TIMEOUT", "65"))
 MAX_RECEIPT_AGE_HOURS = int(os.getenv("MAX_RECEIPT_AGE_HOURS", "24"))
+# Payments left WAITING because the bank / cheki gave no clear answer are asked again in the background:
+# every RECHECK_MINUTES (0 = off), for payments sent in the last RECHECK_HOURS, at most RECHECK_LIMIT per run
+# (cheki allows about 30 requests a minute). A payment is only asked again RECHECK_MINUTES - 5 minutes after
+# its last check.
+RECHECK_MINUTES = int(os.getenv("RECHECK_MINUTES", "30").strip() or "0")
+RECHECK_HOURS = int(os.getenv("RECHECK_HOURS", "24").strip() or "24")
+RECHECK_LIMIT = int(os.getenv("RECHECK_LIMIT", "15").strip() or "15")
+RECHECK_MIN_AGE_MINUTES = max(5, RECHECK_MINUTES - 5)
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 PHOTOS_DIR = DATA_DIR / "photos"

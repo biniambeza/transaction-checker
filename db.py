@@ -1,8 +1,12 @@
 """SQLite storage for businesses, waiters, submitted payments and multi-period reconciliation."""
+import hmac
 import re
+import secrets
 import sqlite3
 import threading
+from datetime import datetime
 
+import banks
 import config
 
 SCHEMA = """
@@ -87,6 +91,22 @@ CREATE TABLE IF NOT EXISTS business_requests (
     reviewed_at   TEXT,
     reviewed_by   INTEGER
 );
+CREATE TABLE IF NOT EXISTS bank_credits (      -- the owner's own bank SMS: "money received" (confirms receipts)
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_id      INTEGER NOT NULL,
+    bank             TEXT,
+    ref              TEXT NOT NULL,
+    amount           REAL,
+    payer            TEXT,
+    receiver_account TEXT,
+    received_at      TEXT,                     -- time written in the SMS (or the phone's receive time)
+    day              TEXT,                     -- business day the money arrived
+    created_at       TEXT NOT NULL,
+    source           TEXT NOT NULL DEFAULT 'telegram',   -- telegram | webhook
+    sender           TEXT,                     -- SMS sender (webhook only)
+    raw_text         TEXT,
+    payment_id       INTEGER                   -- the receipt it confirmed; NULL until matched
+);
 """
 INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_payments_biz_day ON payments(business_id, day);
@@ -99,6 +119,9 @@ CREATE INDEX IF NOT EXISTS ix_biz_waiters_user ON business_waiters(tg_id);
 CREATE INDEX IF NOT EXISTS ix_biz_owners_user ON business_owners(tg_id);
 CREATE INDEX IF NOT EXISTS ix_biz_req_status ON business_requests(status);
 CREATE INDEX IF NOT EXISTS ix_biz_req_user ON business_requests(tg_id);
+CREATE INDEX IF NOT EXISTS ix_bank_credits_biz_ref ON bank_credits(business_id, ref);
+CREATE INDEX IF NOT EXISTS ix_bank_credits_payment ON bank_credits(payment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_biz_sms_token ON businesses(sms_token);
 """
 
 
@@ -111,6 +134,9 @@ NEW_PAYMENT_COLUMNS = {
 }
 NEW_USER_COLUMNS = {
     "active_business_id": "INTEGER", "is_superadmin": "INTEGER NOT NULL DEFAULT 0",
+}
+NEW_BUSINESS_COLUMNS = {
+    "sms_token": "TEXT",   # secret in the store's bank-SMS webhook link (/sms/<token>)
 }
 PAYMENT_COLUMNS = {
     "waiter_id", "day", "month", "year", "business_id", "created_at", "kind", "photo_path", "qr_data", "ocr_text", "raw_text",
@@ -138,6 +164,11 @@ def init() -> None:
     for col, typ in NEW_USER_COLUMNS.items():
         if col not in existing_u:
             _conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+
+    existing_b = {r[1] for r in _conn.execute("PRAGMA table_info(businesses)")}
+    for col, typ in NEW_BUSINESS_COLUMNS.items():
+        if col not in existing_b:
+            _conn.execute(f"ALTER TABLE businesses ADD COLUMN {col} {typ}")
 
     existing_d = {r[1] for r in _conn.execute("PRAGMA table_info(days)")}
     if existing_d and "business_id" not in existing_d:
@@ -186,9 +217,20 @@ def photo_file_id(photo_path: str) -> str | None:
     return row["photo_file_id"] if row else None
 
 
-def _query(sql: str, params=()) -> list[dict]:
+SECRET_COLUMNS = ("sms_token",)   # never handed out with store rows (they reach the dashboard / waiters)
+
+
+def _raw_query(sql: str, params=()) -> list[dict]:
     with _lock:
         return [dict(r) for r in _conn.execute(sql, params).fetchall()]
+
+
+def _query(sql: str, params=()) -> list[dict]:
+    rows = _raw_query(sql, params)
+    for r in rows:
+        for col in SECRET_COLUMNS:
+            r.pop(col, None)
+    return rows
 
 
 def _one(sql: str, params=()) -> dict | None:
@@ -718,3 +760,106 @@ def summary(day: str | None = None, rows: list[dict] | None = None, business_id:
         "by_bank": sorted(by_bank.values(), key=lambda b: -b["total"]),
         "by_customer": sorted(by_payer.values(), key=lambda p: -p["total"])[:20],
     }
+
+
+# ---------------------------------------------------------------- bank SMS confirmations ("credits")
+def get_sms_token(business_id: int, create: bool = True) -> str | None:
+    """The store's secret for its bank-SMS webhook link; made on first use."""
+    row = _raw_query("SELECT sms_token FROM businesses WHERE id=?", (business_id,))
+    if not row:
+        return None
+    if row[0]["sms_token"] or not create:
+        return row[0]["sms_token"]
+    return regenerate_sms_token(business_id)
+
+
+def regenerate_sms_token(business_id: int) -> str:
+    """A new secret: the old webhook link stops working at once."""
+    token = secrets.token_urlsafe(24)
+    _exec("UPDATE businesses SET sms_token=? WHERE id=?", (token, business_id))
+    return token
+
+
+def business_by_sms_token(token: str | None) -> dict | None:
+    """The active store whose webhook secret is `token` (compared in constant time), else None."""
+    token = (token or "").strip()
+    if not token or len(token) > 200:
+        return None
+    found = None
+    for row in _raw_query("SELECT id, sms_token FROM businesses WHERE active=1 AND sms_token IS NOT NULL"):
+        if hmac.compare_digest(row["sms_token"].encode(), token.encode()) and found is None:
+            found = row["id"]
+    return get_business(found) if found is not None else None
+
+
+def add_bank_credit(business_id: int, ref: str, amount: float | None, bank: str | None = None,
+                    payer: str | None = None, received_at: str | None = None, source: str = "telegram",
+                    raw_text: str | None = None, receiver_account: str | None = None,
+                    sender: str | None = None) -> tuple[dict, bool]:
+    """Saves a 'money received' SMS. Returns (credit, True), or (the stored one, False) when the same SMS
+    (same store, reference and amount) was saved before."""
+    ref = (ref or "").strip().upper()
+    with _lock:
+        row = _conn.execute(
+            "SELECT * FROM bank_credits WHERE business_id=? AND ref=? AND "
+            "((amount IS NULL AND ? IS NULL) OR abs(amount - ?) < 0.005) ORDER BY id LIMIT 1",
+            (business_id, ref, amount, amount if amount is not None else 0)).fetchone()
+        if row:
+            return dict(row), False
+        when = None
+        if received_at:
+            try:
+                when = datetime.fromisoformat(received_at)
+            except ValueError:
+                when = None
+        cur = _conn.execute(
+            "INSERT INTO bank_credits (business_id, bank, ref, amount, payer, receiver_account, received_at, day, "
+            "created_at, source, sender, raw_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (business_id, bank, ref, amount, payer, receiver_account, received_at,
+             config.business_day(when) if when and when.tzinfo else config.business_day(),
+             config.now_utc().isoformat(), source, sender, (raw_text or "")[:2000] or None))
+        _conn.commit()
+        cid = cur.lastrowid
+    return get_bank_credit(cid), True
+
+
+def get_bank_credit(credit_id: int) -> dict | None:
+    return _one("SELECT * FROM bank_credits WHERE id=?", (credit_id,))
+
+
+def find_unmatched_credit(business_id: int | None, ref: str | None) -> dict | None:
+    """The oldest not-yet-used bank SMS of this store with the same reference (OCR look-alikes allowed)."""
+    if business_id is None or not ref:
+        return None
+    rows = _query("SELECT * FROM bank_credits WHERE business_id=? AND payment_id IS NULL AND length(ref)=? "
+                  "ORDER BY id", (business_id, len(ref)))
+    return next((c for c in rows if banks.same_ref(c["ref"], ref)), None)
+
+
+def payments_for_ref(business_id: int, ref: str, status: str | None = None) -> list[dict]:
+    """Live (not deleted) payments of this store with the same reference, oldest first."""
+    if not ref:
+        return []
+    sql = f"{_PAYMENT_SELECT} WHERE p.business_id=? AND p.deleted_at IS NULL AND length(p.tx_ref)=?"
+    params: list = [business_id, len(ref)]
+    if status:
+        sql += " AND p.status=?"
+        params.append(status)
+    rows = _query(sql + " ORDER BY p.id", tuple(params))
+    return [p for p in rows if banks.same_ref(p["tx_ref"], ref)]
+
+
+def link_credit(credit_id: int, payment_id: int) -> bool:
+    """Marks the SMS as used by this payment. False if it already belongs to a payment (one SMS, one receipt)."""
+    return _exec_count("UPDATE bank_credits SET payment_id=? WHERE id=? AND payment_id IS NULL",
+                       (payment_id, credit_id)) > 0
+
+
+def credit_for_payment(payment_id: int) -> dict | None:
+    return _one("SELECT * FROM bank_credits WHERE payment_id=? ORDER BY id LIMIT 1", (payment_id,))
+
+
+def unmatched_credits(business_id: int, day: str | None = None) -> list[dict]:
+    """Money the bank says arrived (that day) that no waiter has sent a receipt for."""
+    return _query("SELECT * FROM bank_credits WHERE business_id=? AND payment_id IS NULL AND day=? ORDER BY id",
+                  (business_id, day or config.business_day()))

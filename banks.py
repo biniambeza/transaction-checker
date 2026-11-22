@@ -483,6 +483,120 @@ def parse_text(text: str) -> Receipt:
     return fallback or r
 
 
+# ------------------------------------------------------------------ the owner's own "money received" SMS
+# Only money coming IN confirms a receipt. Any outgoing wording makes the SMS a debit, never a credit.
+CREDIT_WORDS_RE = re.compile(
+    r"\byou have (?:just )?received\b|\b(?:has|have) been credited\b|\b(?:is|was|got) credited\b|"
+    r"\bcredited (?:with|to|by|from|into)\b|\breceived (?:ETB|birr|br\b)|\bdeposited (?:to|into|in) your\b|"
+    r"\bincoming (?:transfer|payment)\b", re.I)
+DEBIT_WORDS_RE = re.compile(
+    r"\byou have (?:just )?(?:transferred|sent|paid|withdrawn|bought|purchased)\b|\b(?:has|have) been debited\b|"
+    r"\b(?:is|was) debited\b|\bdebited (?:with|from|by)\b|\byou paid\b|\bwithdrawn\b|\bwithdrawal\b|"
+    r"ETB\s?" + NUM + r"\s+(?:was\s+|has been\s+)?sent to\b", re.I)
+_CREDIT_AMOUNT_RE = re.compile(r"(?:ETB|Birr|Br)\.?\s?(?P<a>" + NUM + r")|(?P<b>" + NUM + r")\s?(?:ETB|Birr|Br)\b", re.I)
+_CREDIT_REF_RE = re.compile(
+    r"(?:\bRef(?:erence)?\.?(?:\s*(?:No|Number|ID|Code)\b)?\.?|\bTxn\.?(?:\s*(?:ID|No|Ref)\b)?\.?|"
+    r"\bTrx\.?(?:\s*(?:ID|No|Ref)\b)?\.?|\bTransaction\s*(?:ID|No|Number|Ref(?:erence)?|Code)\b\.?|\bFT\s*No\b\.?)"
+    r"\s*(?:is\b)?\s*[:#=]?\s*(?P<ref>" + LOOSE_REF + r")", re.I)
+_CREDIT_FT_RE = re.compile(r"\bFT\d{5}[A-Z0-9]{5}\b")
+_CREDIT_LEAD_REF_RE = re.compile(r"^\s*(?P<ref>[A-Z0-9]{8,16})\s+Confirmed\b")   # M-Pesa: "SKL1ABC2DE Confirmed."
+_CREDIT_PAYER_RE = re.compile(
+    r"\b(?:from|by)\s+(?P<payer>[A-Za-z][A-Za-z .'&-]{1,60}?)\s*"
+    r"(?=\(|,|;|\.\s|\.$|\s(?:on|with|at|to|for|via|ref|txn|trx|transaction|your|account|acc|a/c)\b|\s?\d|$)", re.I)
+_CREDIT_ACCOUNT_RE = re.compile(
+    r"\byour\s+(?:account|acc(?:t)?\.?|a/c)(?:\s+(?:no\.?|number))?\s*[:#]?\s*(?P<acct>[\d*xX]{4,})|"
+    r"\b(?:account|a/c)\s+(?:no\.?\s*)?(?P<acct2>[\d*xX]{4,})\s+(?:has been|is|was) credited", re.I)
+_CREDIT_TIME_RE = re.compile(
+    r"(?P<t>\d{1,2}[/-]\d{1,2}[/-]\d{2,4}(?:,?\s*(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?|"
+    r"\d{1,2}[- ][A-Za-z]{3}[- ]\d{4}(?:,?\s*(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?|"
+    r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?)", re.I)
+_CREDIT_TIME_FORMATS = ["%d-%m-%Y %H:%M", "%d/%m/%y %H:%M:%S", "%d/%m/%y %H:%M", "%d/%m/%Y %I:%M %p",
+                        "%d/%m/%y %I:%M %p", "%d/%m/%Y %I:%M:%S %p", "%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M",
+                        "%d %b %Y %H:%M", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%y"]
+
+
+def _credit_time(s: str | None) -> datetime | None:
+    t = parse_time(s)
+    if t or not s:
+        return t
+    s = re.sub(r"\s+", " ", s.replace(",", " ").replace(" at ", " ")).strip(" .")
+    for fmt in _CREDIT_TIME_FORMATS:
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=config.TZ)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_credit_sms(text: str | None) -> Receipt | None:
+    """The store owner's bank / wallet SMS for money RECEIVED (CBE 'has been Credited with', telebirr
+    'You have received', '… credited with ETB … Ref/Txn …' of Abyssinia, Awash, Dashen, Coop and others).
+
+    Returns a Receipt (bank, ref, amount, payer, time, receiver_account when shown), or None when the
+    text is not a credit SMS — debit / sent / paid messages always give None. The reference is checked
+    with valid_ref(); ref is None when it can't be read."""
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    flat = re.sub(r"(\d)\s*([.,])\s*(\d{2})\b(?!\d)", r"\1\2\3", flat)    # OCR / copy: '450 . 00' -> '450.00'
+    credit = CREDIT_WORDS_RE.search(flat)
+    if not credit or DEBIT_WORDS_RE.search(flat):
+        return None
+
+    # The credited amount: the one written closest to the 'credited' / 'received' words (not the balance).
+    amount, best = None, None
+    for m in _CREDIT_AMOUNT_RE.finditer(flat):
+        before = flat[max(0, m.start() - 30):m.start()]
+        if re.search(r"balance|fee|charge|vat|commission", before, re.I):
+            continue
+        dist = m.start() - credit.end() if m.start() >= credit.end() else (credit.start() - m.end()) * 2
+        if dist > 120:
+            continue
+        if best is None or dist < best:
+            best, amount = dist, _to_amount(m.group("a") or m.group("b"))
+    if amount is None:
+        return None
+
+    r = Receipt(amount=amount)
+    if re.search(r"has been Credited with ETB", flat, re.I) and re.search(r"\bCBE\b|commercial bank", flat, re.I):
+        r.bank = "CBE"
+    elif re.search(r"You have received ETB", flat, re.I) and re.search(r"tele\s?birr|ethio\s?telecom|transaction number is", flat, re.I):
+        r.bank = "telebirr"
+    else:
+        r.bank = detect_bank(flat)
+
+    t = _CREDIT_TIME_RE.search(flat, credit.start()) or _CREDIT_TIME_RE.search(flat)
+    r.time = _credit_time(t.group("t")) if t else None
+
+    bank_rules = r.bank if r.bank in REF_RULES else None
+    for m in _CREDIT_REF_RE.finditer(flat):
+        ref = extract_ref(m.group("ref"), bank_rules, r.time) or extract_ref(m.group("ref"))
+        if ref:
+            r.ref = ref
+            break
+    if not r.ref:
+        lead = _CREDIT_LEAD_REF_RE.match(flat)
+        ft = _CREDIT_FT_RE.search(flat.upper())
+        url = re.search(r"https?://\S+", flat)
+        link = from_url(url.group(0).rstrip(".,)")) if url else None
+        if lead and valid_ref(lead.group("ref")):
+            r.ref = lead.group("ref")
+        elif ft:
+            r.ref = ft.group(0)
+        elif link and link.ref and valid_ref(link.ref):
+            r.ref = link.ref
+    if not r.bank:
+        r.bank = guess_bank_from_ref(r.ref)
+
+    p = _CREDIT_PAYER_RE.search(flat, max(0, credit.start() - 10)) or _CREDIT_PAYER_RE.search(flat)
+    if p:
+        payer = p.group("payer").strip(" .-")
+        if payer and not re.match(r"(?:your|the|a|an|account|acc|bank)\b", payer, re.I):
+            r.payer = payer
+    a = _CREDIT_ACCOUNT_RE.search(flat)
+    if a:
+        r.receiver_account = re.sub(r"[xX]", "*", a.group("acct") or a.group("acct2"))
+    return r
+
+
 # ------------------------------------------------------------------ is it really the owner's money?
 def _digits(s: str) -> str:
     return re.sub(r"\D", "", s or "")

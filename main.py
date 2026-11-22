@@ -56,6 +56,36 @@ async def restore_database(app) -> None:
             await asyncio.sleep(5)
 
 
+async def keep_awake() -> None:
+    """Render's free plan puts a service to sleep after 15 minutes without web visits, and Telegram
+    messages don't wake it. Visiting our own public address every 10 minutes keeps the bot running.
+    (It can't wake a sleeping server - an outside pinger like UptimeRobot is still the safest.)"""
+    import aiohttp
+    url = config.WEBAPP_URL.rstrip("/") + "/"
+    while True:
+        await asyncio.sleep(config.KEEP_AWAKE_SECONDS)
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(url, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                    log.debug("Keep-awake visit: HTTP %s", r.status)
+        except Exception as e:  # noqa: BLE001 - try again next time
+            log.info("Keep-awake visit failed: %s", e)
+
+
+async def recheck_loop(bot, first_delay: float = 60) -> None:
+    """Every RECHECK_MINUTES, asks the bank / cheki again about payments still WAITING because they got no
+    clear answer (bank site down, cheki busy). Small rounds, one payment at a time: gentle on cheki's
+    rate limit and on Render's tiny CPU."""
+    from bot import recheck_waiting
+    await asyncio.sleep(first_delay)       # let the bot settle (and a restored database load) first
+    while True:
+        try:
+            await recheck_waiting(bot)
+        except Exception:  # noqa: BLE001 - try again next round
+            log.exception("Automatic re-check round failed")
+        await asyncio.sleep(config.RECHECK_MINUTES * 60)
+
+
 async def main() -> None:
     tunnel_proc = None
     runner = None
@@ -112,6 +142,10 @@ async def main() -> None:
         menu_task = asyncio.create_task(refresh_owner_menus(app)) if setup_ok else None
         if cloud_backup.enabled():
             backup_task = asyncio.create_task(cloud_backup.run(app.bot))
+        awake_task = (asyncio.create_task(keep_awake())
+                      if config.ON_RENDER and config.WEBAPP_URL and config.KEEP_AWAKE_SECONDS > 0 else None)
+        recheck_task = (asyncio.create_task(recheck_loop(app.bot))
+                        if config.BANK_CHECK and config.RECHECK_MINUTES > 0 else None)
         me = await app.bot.get_me()
         log.info("Bot @%s is running. Owners: %s. Press Ctrl+C to stop.", me.username, sorted(config.OWNER_IDS))
         try:
@@ -120,6 +154,10 @@ async def main() -> None:
         finally:
             if menu_task and not menu_task.done():
                 menu_task.cancel()
+            if awake_task:
+                awake_task.cancel()
+            if recheck_task:
+                recheck_task.cancel()
             await app.updater.stop()
             await app.stop()
     finally:

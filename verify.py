@@ -181,12 +181,113 @@ def classify_offline(pid: int, tamper: bool = False) -> str | None:
     return reason
 
 
+# ------------------------------------------------------------------ the owner's bank SMS ("credits")
+def sms_confirmed_msg(credit: dict, currency: str | None = None) -> str:
+    msg = f"Confirmed by the owner's bank SMS: {config.money(credit.get('amount'), currency)}"
+    return msg + (f" from {credit['payer']}" if credit.get("payer") else "")
+
+
+def sms_amount_reason(sms_amount: float, claimed: float, currency: str | None = None) -> str:
+    return (f"Wrong amount: bank SMS shows {config.money(sms_amount, currency)}, "
+            f"receipt says {config.money(claimed, currency)}")
+
+
+def _payment_ref(p: dict) -> str | None:
+    return p.get("tx_ref") or receipt_from_payment(p).ref
+
+
+def apply_credit(pid: int, credit: dict) -> banks.BankCheck | None:
+    """The owner's bank SMS for the same reference decides a PENDING payment: same amount (or none on the
+    receipt) -> VALID, other amount -> FRAUD. The SMS is linked to the payment, so it can confirm only one.
+
+    Returns None (nothing changed) when the payment isn't pending, the SMS is already used, or the receipt
+    itself shows fraud (other receiver, used before, edited) - then the normal rules decide."""
+    p = db.get_payment(pid)
+    if (not p or p["status"] != "pending" or p.get("deleted_at") or credit.get("payment_id")
+            or p.get("business_id") != credit.get("business_id")):
+        return None
+    ref = _payment_ref(p)
+    if not banks.same_ref(ref, credit.get("ref")):
+        return None
+    accounts, names = business_accounts(p.get("business_id"))
+    dup, same_biz = find_earlier_duplicate(pid, p.get("tx_ref"), p.get("receipt_url"), p.get("business_id"))
+    if dup or _offline_reason(receipt_from_payment(p), p.get("flags"), accounts, names, dup, same_biz):
+        return None
+    if not db.link_credit(credit["id"], pid):
+        return None      # another receipt took this SMS a moment ago
+
+    curr = p.get("business_currency")
+    now = config.now_utc().isoformat()
+    sms_amount, claimed = credit.get("amount"), p.get("amount")
+    changes = {"checked_at": now, "tx_ref": credit["ref"]}   # the bank's spelling of the code
+    if not p.get("bank") and credit.get("bank"):
+        changes["bank"] = credit["bank"]
+    if not p.get("payer") and credit.get("payer"):
+        changes["payer"] = credit["payer"]
+    if not p.get("receipt_time") and credit.get("received_at"):
+        changes["receipt_time"] = credit["received_at"]
+    if claimed is None and sms_amount is not None:
+        changes["amount"] = claimed = sms_amount
+
+    if sms_amount is not None and claimed is not None and abs(sms_amount - claimed) > 0.009:
+        reason = sms_amount_reason(sms_amount, claimed, curr)
+        changes.update(bank_check="mismatch", bank_check_msg=f"Bank SMS: {reason}", **_reject_changes(reason))
+        result = banks.BankCheck("mismatch", f"Bank SMS: {reason}")
+    else:
+        msg = sms_confirmed_msg(credit, curr)
+        changes.update(bank_check="ok", bank_check_msg=msg)
+        if config.AUTO_VERIFY:
+            changes.update(status="verified", reviewed_at=now, fraud_reason=None)
+        result = banks.BankCheck("ok", msg)
+    db.update_payment(pid, **changes)
+    return result
+
+
+def apply_stored_credit(pid: int) -> banks.BankCheck | None:
+    """A waiter's PENDING payment: is there an unused bank SMS with the same code in this store? Apply it."""
+    p = db.get_payment(pid)
+    if not p or p["status"] != "pending" or p.get("deleted_at"):
+        return None
+    credit = db.find_unmatched_credit(p.get("business_id"), _payment_ref(p))
+    return apply_credit(pid, credit) if credit else None
+
+
+def match_credit(credit: dict) -> tuple[dict | None, str | None]:
+    """A new bank SMS: find the store's receipt with the same code.
+
+    Returns (payment, outcome): 'ok' (confirmed, VALID - or bank-confirmed waiting when AUTO_VERIFY is off),
+    'mismatch' (FRAUD: wrong amount), 'already' (an already VALID receipt - the SMS is linked to it),
+    'other' (a receipt that stays as it is, e.g. in the fraud list - the owner decides), or (None, None)."""
+    if credit.get("payment_id"):
+        return db.get_payment(credit["payment_id"]), "linked"
+    bid, ref = credit["business_id"], credit["ref"]
+    for p in db.payments_for_ref(bid, ref, status="pending"):
+        res = apply_credit(p["id"], credit)
+        if res:
+            return db.get_payment(p["id"]), res.status
+    others = db.payments_for_ref(bid, ref)
+    for p in others:
+        if p["status"] == "verified" and db.link_credit(credit["id"], p["id"]):
+            return db.get_payment(p["id"]), "already"
+    if others:
+        return others[0], "other"
+    return None, None
+
+
 async def check_payment(pid: int) -> banks.BankCheck | None:
     """Looks the payment up at the bank, stores the result and sorts a PENDING payment into
-    VALID (verified), FRAUD (rejected + fraud_reason) or leaves it WAITING (pending)."""
+    VALID (verified), FRAUD (rejected + fraud_reason) or leaves it WAITING (pending).
+
+    The owner's bank SMS comes first: when one with the same code is stored, the bank isn't asked."""
     p = db.get_payment(pid)
     if not p:
         return None
+    if p["status"] == "pending" and not p.get("deleted_at"):
+        sms = apply_stored_credit(pid)
+        if sms:
+            return sms
+    if db.credit_for_payment(pid):    # already decided by the owner's bank SMS
+        return banks.BankCheck(p.get("bank_check") or "ok", p.get("bank_check_msg") or "Confirmed by the owner's bank SMS")
     r = receipt_from_payment(p)
     accounts, names = business_accounts(p.get("business_id"))
 
@@ -194,6 +295,8 @@ async def check_payment(pid: int) -> banks.BankCheck | None:
     named = banks.detect_bank(" ".join(x for x in (p.get("ocr_text"), p.get("raw_text"), p.get("qr_data")) if x))
     bank_guessed = not (r.url and banks.from_url(r.url)) and named != r.bank
     result = await banks.check_online(r, p["amount"], accounts=accounts, names=names, bank_guessed=bank_guessed)
+    if db.credit_for_payment(pid):
+        return result     # the owner's bank SMS decided it while the bank was being asked: keep that
     changes = {"bank_check": result.status, "bank_check_msg": result.message,
                "checked_at": config.now_utc().isoformat()}
     found = result.receipt

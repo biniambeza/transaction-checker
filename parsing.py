@@ -157,20 +157,70 @@ def parse_text_entry(text: str) -> tuple[str | None, float | None]:
     return _complete_ref(text, normalize_ref(ref_tok) if ref_tok else None), amount
 
 
+URL_RE = re.compile(r"\bhttps?://[^\s<>\"'`]+", re.I)
+# Bank links written without 'https://' (some SMS do that); only official bank hosts, and only with a path.
+BARE_LINK_RE = re.compile(
+    r"(?<![\w./@-])(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(h) for h in banks.HOSTS) + r")(?::\d+)?/[^\s<>\"'`]+",
+    re.I)
+
+
+def _is_receipt_link(url: str) -> bool:
+    """A link to one particular receipt (not a bank's home page like https://www.cbe.com.et/)."""
+    u = urlparse(url)
+    return bool(u.hostname) and bool(u.path.strip("/") or u.query)
+
+
+def find_links(text: str) -> list[tuple[str, int, int]]:
+    """Receipt links in typed / forwarded text: [(url, start, end)], in order."""
+    text = text or ""
+    found: list[tuple[str, int, int]] = []
+    for rx, prefix in ((URL_RE, ""), (BARE_LINK_RE, "https://")):
+        for m in rx.finditer(text):
+            if any(s <= m.start() < e for _, s, e in found):
+                continue        # part of a link found already
+            raw = m.group(0).rstrip(".,;:!?)]}>'\"")
+            url = prefix + raw
+            if _is_receipt_link(url):
+                found.append((url, m.start(), m.start() + len(raw)))
+    return sorted(found, key=lambda f: f[1])
+
+
 def text_receipt(text: str) -> banks.Receipt:
-    """Receipt info from typed/forwarded text: bank SMS wording first, then 'CODE AMOUNT'."""
-    r = banks.parse_text(text)
+    """Receipt info from typed/forwarded text: bank SMS wording first, then 'CODE AMOUNT'.
+
+    An official bank receipt link in the text (pasted, or inside a forwarded bank SMS) is kept in receipt.url
+    and gives the bank (and the code, when the link carries one); links to other websites are ignored."""
+    text = text or ""
+    links = find_links(text)
+    rest = text
+    for url, start, end in reversed(links):        # read the code / amount from the words, not the link
+        rest = rest[:start] + " " + rest[end:]
+    r = banks.parse_text(rest)
     if not r.ref or r.amount is None:
-        ref, amount = parse_text_entry(text)
+        ref, amount = parse_text_entry(rest)
         r.merge(banks.Receipt(ref=ref, amount=amount))
+    if not links:
+        return r
+
+    official = next((o for o in (banks.from_url(u) for u, _, _ in links) if o), None)
+    if official:
+        # The bank's own link decides the bank and the code (a path word like 'aureceipt' is not a code).
+        if official.ref and not any(c.isdigit() for c in official.ref):
+            official.ref = None
+        return official.merge(r)    # what the words add: amount, receiver, time, or the code if the link has none
+    # A link to any other website in TEXT is ignored (bank SMS can contain short links or adverts), so it
+    # can't turn a genuine forwarded SMS into "fake receipt link" fraud. Unknown links inside a QR code on
+    # a screenshot are still flagged (see analyze_image).
     return r
 
 
 def split_entries(text: str) -> list[tuple[banks.Receipt, str]]:
-    """One bank SMS / labelled message = one entry; otherwise every line is an entry."""
+    """One bank SMS / labelled message / message with a receipt link = one entry; otherwise every line
+    is an entry."""
     text = (text or "").strip()
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if len(lines) <= 1 or banks.parse_text(text).ref or find_ref(text, fallback=False):
+    if (len(lines) <= 1 or find_links(text) or banks.parse_text(text).ref
+            or find_ref(text, fallback=False)):
         return [(text_receipt(text), text)]
     return [(text_receipt(ln), ln) for ln in lines]
 

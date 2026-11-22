@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 from aiohttp import web
@@ -15,6 +16,7 @@ import config
 import db
 import pdf_report
 import reports
+import store_accounts
 import verify
 
 log = logging.getLogger(__name__)
@@ -127,16 +129,13 @@ def _day(request: web.Request) -> str:
 
 
 def _split_accounts(accounts_str: str) -> dict:
-    accs = [a.strip() for a in (accounts_str or "").split(",") if a.strip()]
-    cbe = ""
-    telebirr = ""
-    for a in accs:
-        digits = re.sub(r"\D", "", a)
-        if len(digits) == 13 and digits.startswith("1") and not cbe:
-            cbe = digits
-        elif not telebirr:
-            telebirr = digits or a
-    return {"cbe": cbe, "telebirr": telebirr, "raw": accounts_str or ""}
+    """{'cbe', 'telebirr', 'other': [...], 'bad_cbe', 'raw'} for the dashboard's Accounts form."""
+    return store_accounts.split_accounts(accounts_str)
+
+
+def _settings_error(message: str, field: str) -> web.HTTPBadRequest:
+    """400 whose JSON names the form field that is wrong (the dashboard shows the message under it)."""
+    return web.HTTPBadRequest(text=json.dumps({"error": message, "field": field}), content_type="application/json")
 
 
 def _serialize(p: dict) -> dict:
@@ -306,11 +305,9 @@ async def api_create_business(request: web.Request) -> web.Response:
     if conflict:
         raise web.HTTPBadRequest(text=conflict)
 
-    cbe = re.sub(r"\D", "", _str(body, "cbe"))
-    telebirr = re.sub(r"\D", "", _str(body, "telebirr"))
-    accounts = ",".join(x for x in (cbe, telebirr) if x)
+    accounts, names = _accounts_from_form(body, {})
 
-    bid = db.create_business(name=name, accounts=accounts, names=_str(body, "names"))
+    bid = db.create_business(name=name, accounts=accounts, names=names or "")
     db.add_business_owner(bid, owner_id)
     known = db.get_user(owner_id)
     db.upsert_user(owner_id, known["name"] if known else f"Owner {owner_id}",
@@ -321,46 +318,58 @@ async def api_create_business(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "business": db.get_business(bid)})
 
 
+def _accounts_from_form(body: dict, current: dict) -> tuple[str, str | None]:
+    """Validated (accounts list, names) from the Accounts form; raises a 400 naming the wrong field.
+
+    cbe / telebirr replace the saved ones (empty = remove). 'other' (other banks' accounts, comma separated)
+    replaces the saved ones when sent; older dashboards that don't send it keep them. names is None when
+    the form didn't send it."""
+    cbe = telebirr = ""
+    if _str(body, "cbe"):
+        cbe, err = store_accounts.clean_cbe(_str(body, "cbe"))
+        if err:
+            raise _settings_error(err, "cbe")
+    if _str(body, "telebirr"):
+        telebirr, err = store_accounts.clean_phone(_str(body, "telebirr"))
+        if err:
+            raise _settings_error(err, "telebirr")
+    if "other" in body:
+        raw = body["other"]
+        raw = ",".join(str(x) for x in raw) if isinstance(raw, list) else _str(body, "other")
+        other, err = store_accounts.clean_other(raw)
+        if err:
+            raise _settings_error(err, "other")
+    else:
+        other = list(current.get("other") or [])
+    names = store_accounts.clean_names(_str(body, "names")) if "names" in body else None
+    return store_accounts.join_accounts(cbe, telebirr, other), names
+
+
+def _accounts_info(biz: dict) -> dict:
+    """The Accounts form's saved values plus plain-words problems with them (bad CBE number, no name…)."""
+    info = _split_accounts(biz.get("accounts"))
+    info["problems"] = store_accounts.settings_problems(biz)
+    return info
+
+
 async def api_business_settings(request: web.Request) -> web.Response:
-    """Store owner saves their CBE, telebirr and account holder names via the WebApp form."""
+    """Store owner saves their CBE, telebirr, other bank accounts and account holder names (WebApp form).
+    Wrong numbers are refused with a 400 {'error', 'field'}; doubtful names are saved with a warning."""
     biz = get_req_business(request, required_owner=True)
     body = await _json_body(request)
+    accounts, names = _accounts_from_form(body, _split_accounts(biz["accounts"]))
 
-    cbe = _str(body, "cbe")
-    telebirr = _str(body, "telebirr")
-    names = _str(body, "names")
-
-    updates = {}
-    if names:
+    updates = {"accounts": accounts}
+    if names is not None:
         updates["names"] = names
-
-    # Clean accounts
-    clean_cbe = re.sub(r"\D", "", cbe) if cbe else None
-    clean_tb = re.sub(r"\D", "", telebirr) if telebirr else None
-
-    # Current accounts
-    current = [a.strip() for a in (biz["accounts"] or "").split(",") if a.strip()]
-    other = [a for a in current if not (len(re.sub(r"\D", "", a)) == 13 and re.sub(r"\D", "", a).startswith("1"))
-             and not (len(re.sub(r"\D", "", a)) in (10, 12) and (re.sub(r"\D", "", a).startswith("09") or re.sub(r"\D", "", a).startswith("2519")))]
-
-    new_accs = []
-    if clean_cbe:
-        new_accs.append(clean_cbe)
-    if clean_tb:
-        new_accs.append(clean_tb)
-    new_accs.extend(other)
-
-    if new_accs:
-        updates["accounts"] = ",".join(new_accs)
-
-    if updates:
-        db.update_business(biz["id"], **updates)
+    db.update_business(biz["id"], **updates)
 
     updated_biz = db.get_business(biz["id"])
     return web.json_response({
         "ok": True,
         "business": updated_biz,
-        "accounts_split": _split_accounts(updated_biz["accounts"])
+        "accounts_split": _accounts_info(updated_biz),
+        "warnings": store_accounts.name_warnings(updated_biz["names"], updated_biz["name"]),
     })
 
 
@@ -440,7 +449,7 @@ async def api_report_data(request: web.Request) -> web.Response:
 
     return web.json_response({
         "business": biz,
-        "accounts_split": _split_accounts(biz["accounts"]) if is_owner else {},
+        "accounts_split": _accounts_info(biz) if is_owner else {},
         "currency": biz.get("currency") or config.CURRENCY,
         "period_type": period_type,
         "period_value": period_val,
@@ -629,11 +638,134 @@ async def api_photo(request: web.Request) -> web.FileResponse:
     return web.FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
 
 
+# ------------------------------------------------------------------ bank SMS webhook (/sms/<store secret>)
+# An SMS-forwarding app on the owner's phone (e.g. "SMS to URL Forwarder") posts each SMS here. Not under
+# /api/, so no Telegram login: the secret in the link is the password. Apps differ, so the body may be JSON,
+# form fields or plain text. Anything but a bad link gets HTTP 200, or the app retries the same SMS forever.
+SMS_MAX_BYTES = 8 * 1024
+SMS_RATE_LIMIT = 30            # SMS per store per SMS_RATE_WINDOW seconds
+SMS_RATE_WINDOW = 60.0
+SMS_TEXT_KEYS = ("text", "message", "body", "msg", "content", "sms")
+SMS_SENDER_KEYS = ("from", "sender", "phone", "address", "number")
+SMS_TIME_KEYS = ("receivedstamp", "sentstamp", "timestamp", "received_at", "receivedat", "sent_at", "sentat",
+                 "time", "date")
+_FORM_BODY_RE = re.compile(r"[^\s=&]+=[^&\s]*(?:&[^\s=&]+=[^&\s]*)*")
+_sms_hits: dict[int, list[float]] = {}
+
+
+def _sms_rate_ok(business_id: int) -> bool:
+    now = time.monotonic()
+    hits = [t for t in _sms_hits.get(business_id, []) if now - t < SMS_RATE_WINDOW]
+    ok = len(hits) < SMS_RATE_LIMIT
+    if ok:
+        hits.append(now)
+    _sms_hits[business_id] = hits
+    return ok
+
+
+def _sms_pick(fields: dict, keys: tuple) -> str:
+    low = {str(k).lower(): v for k, v in fields.items()}
+    for k in keys:
+        v = low.get(k)
+        if v is None or isinstance(v, (dict, list, bool)):
+            continue
+        s = str(v).strip()
+        if s:
+            return s
+    return ""
+
+
+def sms_fields(raw: bytes, content_type: str = "", extra: dict | None = None) -> tuple[str, str, str]:
+    """(text, sender, timestamp) from a forwarded-SMS request body: JSON (also one level nested, or a list),
+    form-encoded, or the plain SMS text. `extra` (query string / multipart fields) fills what the body lacks."""
+    body = raw.decode("utf-8", "replace").strip()
+    ct = (content_type or "").lower()
+    fields: dict = {}
+    structured = False
+    if "json" in ct or body[:1] in ("{", "["):
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            data = next((x for x in data if isinstance(x, dict)), None)
+        if isinstance(data, dict):
+            structured = True
+            fields = dict(data)
+            for v in data.values():          # e.g. {"data": {"from": …, "text": …}}
+                if isinstance(v, dict):
+                    for k2, v2 in v.items():
+                        fields.setdefault(k2, v2)
+    if not structured and body and ("form-urlencoded" in ct or _FORM_BODY_RE.fullmatch(body)):
+        fields = dict(parse_qsl(body, keep_blank_values=True))
+        structured = bool(fields)
+    for k, v in (extra or {}).items():
+        fields.setdefault(k, v)
+    text = _sms_pick(fields, SMS_TEXT_KEYS)
+    if not text and not structured:
+        text = body
+    return text, _sms_pick(fields, SMS_SENDER_KEYS), _sms_pick(fields, SMS_TIME_KEYS)
+
+
+def sms_stamp(value: str | None):
+    """Phone timestamp -> aware datetime: epoch milliseconds / seconds (as text or number) or an ISO date."""
+    s = (value or "").strip()
+    if re.fullmatch(r"\d{9,13}(?:\.\d+)?", s):
+        n = float(s)
+        if n > 1e11:
+            n /= 1000.0
+        try:
+            return datetime.fromtimestamp(n, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return banks.parse_time(s) if s else None
+
+
+async def sms_webhook(request: web.Request) -> web.Response:
+    biz = db.business_by_sms_token(request.match_info.get("token"))
+    if not biz:
+        raise web.HTTPNotFound(text="Unknown link")
+    if not _sms_rate_ok(biz["id"]):
+        # The app retries later, so nothing is lost.
+        return web.json_response({"ok": False, "error": "too many requests"}, status=429)
+    skipped = {"ok": True, "stored": False}
+    if request.content_length is not None and request.content_length > SMS_MAX_BYTES:
+        return web.json_response({**skipped, "reason": "too_large"})
+    extra = {k: v for k, v in request.query.items()}
+    raw = b""
+    if request.content_type.startswith("multipart/"):
+        if request.content_length is None:
+            return web.json_response({**skipped, "reason": "too_large"})
+        form = await request.post()
+        extra.update({k: v for k, v in form.items() if isinstance(v, str)})
+    else:
+        raw = await request.content.read(SMS_MAX_BYTES + 1)
+        if len(raw) > SMS_MAX_BYTES:
+            return web.json_response({**skipped, "reason": "too_large"})
+    text, sender, stamp = sms_fields(raw, request.content_type, extra)
+    r = banks.parse_credit_sms(text) if text else None
+    if not r:
+        return web.json_response({**skipped, "reason": "not_a_credit"})   # other SMS are not kept
+    when = sms_stamp(stamp)
+    if when:
+        r.time = when       # the phone's own receive time
+    import bot as botmod    # local import: bot.py doesn't need the web server
+    tgbot = request.app.get(BOT_KEY)
+    res = await botmod.receive_credit(tgbot, biz, r, source="webhook", raw=text[:2000], sender=sender[:64] or None)
+    log.info("Bank SMS webhook for store %s: stored=%s reason=%s payment=%s", biz["id"], res["stored"],
+             res.get("reason"), res.get("payment_id"))
+    if res.get("reason") == "wrong_account" and tgbot:
+        await botmod.notify_business_owners(tgbot, biz["id"], "📲 From your phone's SMS forwarding:\n" + res["text"])
+    return web.json_response({"ok": True, "stored": res["stored"], "reason": res.get("reason"),
+                              "payment_id": res.get("payment_id"), "outcome": res.get("outcome")})
+
+
 async def start_web(bot) -> web.AppRunner:
     app = web.Application(middlewares=[auth_middleware])
     app[BOT_KEY] = bot
     app.add_routes([
         web.get("/", index),
+        web.post("/sms/{token}", sms_webhook),
         web.get("/api/me", api_me),
         web.get("/api/businesses", api_businesses),
         web.post("/api/businesses", api_create_business),

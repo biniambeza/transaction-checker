@@ -7,7 +7,7 @@ import uuid
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
-                      MenuButtonCommands, MenuButtonWebApp, Update, WebAppInfo)
+                      MenuButtonCommands, MenuButtonWebApp, ReplyParameters, Update, WebAppInfo)
 from telegram.error import TelegramError
 from telegram.ext import (AIORateLimiter, Application, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
@@ -19,6 +19,7 @@ import db
 import parsing
 import pdf_report
 import reports
+import store_accounts
 import verify
 
 log = logging.getLogger(__name__)
@@ -26,8 +27,9 @@ H = html.escape
 
 WAITER_HELP = (
     "🛒 <b>Waiter guide</b>\n\n"
-    "📸 Take a photo of the customer's payment screen (CBE, telebirr, any bank) and send it here.\n"
-    "You can also forward the bank SMS, or type the code and amount, e.g. <code>FT263113HT19 450</code>.\n\n"
+    "📸 Send a photo of the customer's payment screen where the <b>QR code is visible</b> "
+    "(CBE, telebirr, any bank), or forward the bank's SMS / receipt link here.\n"
+    "You can also type the code and amount, e.g. <code>FT263113HT19 450</code>.\n\n"
     "The bot checks the receipt with the bank and sends it to your business owner.\n\n"
     "• /today – your entries today\n"
     "• /undo – delete your last entry (within 10 minutes)"
@@ -45,7 +47,13 @@ OWNER_HELP = (
     "receipts paid to any other account are rejected as fraud\n"
     "• <code>/setcbe 1000123456076</code>\n"
     "• <code>/settelebirr 0911223344</code>\n"
-    "• <code>/setnames Abebe Kebede</code> – account holder name on receipts\n\n"
+    "• <code>/setnames Abebe Kebede</code> – account holder name exactly as printed on receipts\n"
+    "• Abyssinia, Dashen, Awash and other banks: dashboard → Accounts → Other bank accounts\n\n"
+    "<b>Bank SMS confirmation</b> – works even when the bank can't be checked online (telebirr, M-Pesa…)\n"
+    "• Forward your bank's 'money received' SMS here: the waiter's receipt with the same reference "
+    "becomes Valid (a different amount is marked as fraud)\n"
+    "• /smslink – let your phone send those SMS automatically\n"
+    "• /credits – money received today without a receipt\n\n"
     "<b>Reports</b>\n"
     "• /summary · /pdf · /export · /mybusiness\n"
     "• /report – open the dashboard"
@@ -220,8 +228,19 @@ def _flags(p: dict) -> list[str]:
     return [f for f in (p.get("flags") or "").split("; ") if f]
 
 
+# Banks whose receipts can only be checked with the receipt LINK (from the receipt's QR code or the SMS).
+LINK_ONLY_BANKS = {"Awash", "eBirr", "Wegagen", "Bunna", "ZamZam", "Siinqee", "CBE Birr"}
+
+
+def needs_receipt_link(p: dict) -> bool:
+    return p.get("bank") in LINK_ONLY_BANKS and not p.get("receipt_url") and p.get("bank_check") != "ok"
+
+
 def waiting_reason(p: dict) -> str:
     """Why a payment is in the WAITING list (not counted yet), in plain words."""
+    if needs_receipt_link(p):
+        return (f"{p['bank']} payments can only be checked with the receipt link — "
+                f"forward the bank's SMS or receipt link, or send a photo where the QR code is visible")
     if not p.get("tx_ref") and not p.get("receipt_url"):
         return "the transaction code could not be read"
     old = next((f for f in _flags(p) if f.lower().startswith("old receipt")), None)
@@ -276,7 +295,8 @@ def entry_text(p: dict, extra: list[str], checking: bool, title: str = "Saved") 
     if p.get("bank_check_msg") and p["status"] != "rejected":
         lines.append(f"{CHECK_ICONS.get(p['bank_check'], 'ℹ️')} {H(p['bank_check_msg'])}")
     lines.append(outcome_line(p, checking))
-    if p["status"] == "pending" and not checking:
+    # (for link-only banks the waiting reason already says to forward the receipt link / SMS)
+    if p["status"] == "pending" and not checking and not needs_receipt_link(p):
         if not p["tx_ref"] and not p.get("receipt_url"):
             lines.append("↩️ <i>Reply to this message with the transaction code.</i>")
         elif p["amount"] is None:
@@ -406,14 +426,17 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     waiter_biz = db.get_waiter_business(u.id)
     db.upsert_user(u.id, u.full_name, u.username, "owner" if owned else "waiter")
 
+    # A store whose saved CBE account / name can't work: one short line, details in /mybusiness.
+    warn = settings_warning_html(owned, short=True)
+    warn = f"\n\n{warn}" if warn else ""
     if is_superadmin(u.id):
         await setup_owner_chat(ctx.bot, u.id)
-        extra = f"\n\nYou also own <b>{H(owned['name'])}</b>.\n\n" + OWNER_HELP if owned else ""
+        extra = f"\n\nYou also own <b>{H(owned['name'])}</b>.\n\n" + OWNER_HELP + warn if owned else ""
         await msg.reply_html(f"👋 Welcome, admin! Your ID: <code>{u.id}</code>\n\n" + ADMIN_HELP + extra,
                              reply_markup=dashboard_markup())
     elif owned:
         await setup_owner_chat(ctx.bot, u.id)
-        await msg.reply_html(f"👋 Welcome, owner of <b>{H(owned['name'])}</b>!\n\n" + OWNER_HELP,
+        await msg.reply_html(f"👋 Welcome, owner of <b>{H(owned['name'])}</b>!\n\n" + OWNER_HELP + warn,
                              reply_markup=dashboard_markup())
     elif waiter_biz:
         await msg.reply_html(f"👋 Welcome! You are a waiter at <b>{H(waiter_biz['name'])}</b>.\n\n" + WAITER_HELP)
@@ -517,6 +540,9 @@ async def _submit(ctx: ContextTypes.DEFAULT_TYPE, msg, pids: list[int], extras: 
         p = db.get_payment(pid)
         if p["status"] != "pending":
             continue  # an owner corrected an already reviewed entry: nothing to decide
+        if verify.apply_stored_credit(pid):
+            await report_outcome(ctx.bot, pid)  # the owner's bank SMS already decided it: no bank call
+            continue
         if alert:
             await alert_flags(ctx.bot, pid, _flags(p), who, biz_id)
         if config.BANK_CHECK and (p["tx_ref"] or p.get("receipt_url")):
@@ -584,6 +610,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     text = msg.text.strip()
 
+    # 0) The store OWNER forwards / pastes their bank's "money received" SMS -> it confirms receipts.
+    #    Only an owner's SMS counts (a waiter could type a fake one): a waiter's text keeps the normal flow.
+    owned = db.get_owner_business(u.id)
+    if owned:
+        credit_sms = banks.parse_credit_sms(text)
+        if credit_sms:
+            res = await receive_credit(ctx.bot, owned, credit_sms, source="telegram", raw=text)
+            await msg.reply_html(res["text"])
+            return
+
     # 1) Reply to one of the bot's receipt messages -> fill in the missing amount / code
     target = None
     if msg.reply_to_message:
@@ -610,13 +646,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # 2) New entries typed (or a bank SMS forwarded) by the waiter
     entries = parsing.split_entries(text)
-    if not any(r.ref for r, _ in entries):
+    if not any(r.ref or r.url for r, _ in entries):   # a receipt link alone is enough to check
         await msg.reply_html("❓ I couldn't find a transaction code.\n\n" + WAITER_HELP)
         return
 
     pids, extras, footer = [], {}, []
     for r, raw in entries:
-        if not r.ref:
+        if not (r.ref or r.url):
             footer.append(f"⏭ Skipped (no code): <code>{H(raw[:40])}</code>")
             continue
         if not r.bank:
@@ -853,17 +889,48 @@ async def cmd_addwaiter(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_html("ℹ️ I couldn't message them yet. Ask them to open the bot and press /start.")
 
 
+def settings_warning_html(biz: dict | None, short: bool = False) -> str:
+    """'⚠️ Please fix…' lines about the store's saved accounts / names ('' when all is fine).
+    short=True: one line for /start and the nightly report."""
+    if not biz:
+        return ""
+    if short:
+        probs = store_accounts.short_problems(biz)
+        return f"⚠️ <b>Account settings:</b> {H('; '.join(probs))} — see /mybusiness" if probs else ""
+    probs = store_accounts.settings_problems(biz)
+    if not probs:
+        return ""
+    return "⚠️ <b>Please fix your account settings</b>\n" + "\n".join(f"• {H(p)}" for p in probs)
+
+
 @owner_only
 async def cmd_mybusiness(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     biz = db.get_owner_business(update.effective_user.id)
     waiters = [w for w in db.get_waiters_for_business(biz["id"]) if w["active"]]
+    split = store_accounts.split_accounts(biz["accounts"])
+    if split["cbe"]:
+        cbe = f"<code>{split['cbe']}</code>"
+    elif split["bad_cbe"]:
+        cbe = (f"⚠️ <code>{split['bad_cbe']}</code> has {len(split['bad_cbe'])} digits (needs 13) – "
+               f"fix it: <code>/setcbe {store_accounts.CBE_EXAMPLE}</code>")
+    else:
+        cbe = f"not set – <code>/setcbe {store_accounts.CBE_EXAMPLE}</code>"
+    tb = (f"<code>{split['telebirr']}</code>" if split["telebirr"]
+          else f"not set – <code>/settelebirr {store_accounts.PHONE_EXAMPLE}</code>")
+    other = (", ".join(f"<code>{a}</code>" for a in split["other"]) if split["other"]
+             else "none – add them in the dashboard (Accounts tab)")
+    names = H(biz["names"]) if biz["names"] else f"not set – <code>/setnames {store_accounts.NAME_EXAMPLE}</code>"
+    warn = settings_warning_html(biz)
     text = (
         f"🏢 <b>{H(biz['name'])}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"👥 Waiters: <b>{len(waiters)}</b> (see /waiters)\n\n"
-        f"🏦 <b>Payment accounts:</b> <code>{H(biz['accounts'] or 'not set – use /setcbe and /settelebirr')}</code>\n"
-        f"👤 <b>Account holder name:</b> <code>{H(biz['names'] or 'not set – use /setnames')}</code>\n\n"
-        "Receipts paid to any other account are rejected as fraud and you get an alert."
+        f"🏦 <b>CBE account:</b> {cbe}\n"
+        f"📱 <b>telebirr:</b> {tb}\n"
+        f"🏛 <b>Other bank accounts:</b> {other}\n"
+        f"👤 <b>Account holder name</b> (as printed on receipts): {names}\n\n"
+        + (warn + "\n\n" if warn else "")
+        + "Receipts paid to any other account are rejected as fraud and you get an alert."
     )
     await update.effective_message.reply_html(text)
 
@@ -875,30 +942,29 @@ async def cmd_setcbe(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not biz:
         await update.effective_message.reply_text("No business configured.")
         return
+    usage = f"Usage: <code>/setcbe {store_accounts.CBE_EXAMPLE}</code>"
     if not ctx.args:
         await update.effective_message.reply_html(
-            "<b>Set your Commercial Bank of Ethiopia (CBE) Account:</b>\n\n"
-            "Usage: <code>/setcbe 1000123456076</code>\n"
-            "(Must be your 13-digit CBE account number)."
+            "<b>Set your Commercial Bank of Ethiopia (CBE) account</b>\n\n"
+            f"{usage}\n"
+            "CBE account numbers have exactly 13 digits and start with 1 (see your CBE app or passbook)."
         )
         return
-    acc = re.sub(r"\D", "", ctx.args[0])
-    if len(acc) != 13 or not acc.startswith("1"):
-        await update.effective_message.reply_text("⚠️ CBE account numbers are 13 digits starting with 1 (e.g. 1000123456076).")
+    acc, error = store_accounts.clean_cbe(" ".join(ctx.args))
+    if error:
+        await update.effective_message.reply_html(f"⚠️ {H(error)}\n\n{usage}")
         return
 
-    current = [a.strip() for a in (biz["accounts"] or "").split(",") if a.strip()]
-    # Replace old CBE or add
-    kept = [a for a in current if not (len(re.sub(r"\D", "", a)) == 13 and re.sub(r"\D", "", a).startswith("1"))]
-    kept.insert(0, acc)
-    new_accounts_str = ",".join(kept)
-    db.update_business(biz["id"], accounts=new_accounts_str)
+    split = store_accounts.split_accounts(biz["accounts"])
+    # The new CBE account replaces the old one (and a mistyped one); telebirr and other banks are kept.
+    db.update_business(biz["id"], accounts=store_accounts.join_accounts(acc, split["telebirr"], split["other"]))
 
     await update.effective_message.reply_html(
-        f"✅ <b>CBE Account Set!</b>\n\n"
+        f"✅ <b>CBE account saved</b>\n\n"
         f"• Store: <b>{H(biz['name'])}</b>\n"
-        f"• CBE Account: <code>{acc}</code>\n\n"
-        f"Automatic CBE bank confirmation is now active! CBE receipts paid to another account will be rejected as fraud."
+        f"• CBE account: <code>{acc}</code>\n\n"
+        f"CBE receipts are now confirmed with the bank automatically. CBE receipts paid to another account "
+        f"will be rejected as fraud."
     )
 
 
@@ -909,25 +975,27 @@ async def cmd_settelebirr(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     if not biz:
         await update.effective_message.reply_text("No business configured.")
         return
+    usage = f"Usage: <code>/settelebirr {store_accounts.PHONE_EXAMPLE}</code>"
     if not ctx.args:
         await update.effective_message.reply_html(
-            "<b>Set your telebirr Account or Merchant Till:</b>\n\n"
-            "Usage: <code>/settelebirr 0911223344</code> or <code>/settelebirr 582910</code>\n"
-            "(Enter your phone number or merchant till code)."
+            "<b>Set your telebirr number</b>\n\n"
+            f"{usage}\n"
+            "The phone number customers send money to: 09xxxxxxxx, 07xxxxxxxx or +2519xxxxxxxx."
         )
         return
-    acc = re.sub(r"\D", "", ctx.args[0])
-    current = [a.strip() for a in (biz["accounts"] or "").split(",") if a.strip()]
-    # Keep CBE accounts
-    kept = [a for a in current if len(re.sub(r"\D", "", a)) == 13 and re.sub(r"\D", "", a).startswith("1")]
-    kept.append(acc)
-    new_accounts_str = ",".join(kept)
-    db.update_business(biz["id"], accounts=new_accounts_str)
+    phone, error = store_accounts.clean_phone(" ".join(ctx.args))
+    if error:
+        await update.effective_message.reply_html(f"⚠️ {H(error)}\n\n{usage}")
+        return
+    split = store_accounts.split_accounts(biz["accounts"])
+    # The new number replaces the old telebirr number; CBE and other bank accounts are kept.
+    db.update_business(biz["id"], accounts=store_accounts.join_accounts(
+        split["cbe"] or split["bad_cbe"], phone, split["other"]))
 
     await update.effective_message.reply_html(
-        f"✅ <b>telebirr Account Set!</b>\n\n"
+        f"✅ <b>telebirr number saved</b>\n\n"
         f"• Store: <b>{H(biz['name'])}</b>\n"
-        f"• telebirr: <code>{acc}</code>\n\n"
+        f"• telebirr: <code>{phone}</code>\n\n"
         f"telebirr payments to other numbers will be rejected as fraud."
     )
 
@@ -939,18 +1007,23 @@ async def cmd_setnames(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not biz:
         await update.effective_message.reply_text("No business configured.")
         return
-    if not ctx.args:
+    new_names = store_accounts.clean_names(" ".join(ctx.args or []))
+    if not new_names:
         await update.effective_message.reply_html(
-            f"Current receiver names: <code>{H(biz['names'] or 'None')}</code>\n\n"
-            "Usage: <code>/setnames Bole Cafe PLC, Abebe Balcha</code>\n"
-            "(Enter business account holder names as they appear on bank receipts)."
+            "<b>Account holder name exactly as printed on receipts</b> "
+            f"(e.g. {store_accounts.NAME_EXAMPLE})\n\n"
+            f"Now saved: <code>{H(biz['names'] or 'nothing')}</code>\n\n"
+            f"Usage: <code>/setnames {store_accounts.NAME_EXAMPLE}</code>\n"
+            "This is the name of the person (or company) who owns the bank account — not the store's name. "
+            "Several names: separate them with commas."
         )
         return
-    new_names = " ".join(ctx.args).strip()
     db.update_business(biz["id"], names=new_names)
+    warnings = store_accounts.name_warnings(new_names, biz["name"])
     await update.effective_message.reply_html(
-        f"✅ Account holder names updated for <b>{H(biz['name'])}</b>:\n<code>{H(new_names)}</code>\n\n"
-        "Receipts with a different receiver name will be rejected as fraud."
+        f"✅ Account holder name saved for <b>{H(biz['name'])}</b>:\n<code>{H(new_names)}</code>\n\n"
+        + "".join(f"⚠️ {H(w)}\n" for w in warnings) + ("\n" if warnings else "")
+        + "Receipts with a different receiver name will be rejected as fraud."
     )
 
 
@@ -1074,6 +1147,153 @@ async def cmd_removeowner(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         pass
 
 
+# ------------------------------------------------------------------ the owner's bank SMS confirms receipts
+async def tell_waiter_sms_outcome(bot, p: dict) -> None:
+    """The owner's bank SMS sorted a waiter's payment: update their receipt message and tell them."""
+    if p.get("chat_id") and p.get("reply_msg_id"):
+        try:
+            await bot.edit_message_text(entry_text(p, [], False), chat_id=p["chat_id"],
+                                        message_id=p["reply_msg_id"], parse_mode="HTML")
+        except TelegramError as e:
+            log.debug("Could not update message for #%s: %s", p["id"], e)
+    text = f"🏦 <b>#{p['id']} checked with the owner's bank SMS</b>"
+    if p.get("tx_ref"):
+        text += f" (<code>{H(p['tx_ref'])}</code>)"
+    text += "\n" + outcome_line(p)
+    kwargs = {}
+    if p.get("chat_id") and p.get("reply_msg_id"):
+        kwargs["reply_parameters"] = ReplyParameters(message_id=p["reply_msg_id"], allow_sending_without_reply=True)
+    try:
+        await bot.send_message(p.get("chat_id") or p["waiter_id"], text, parse_mode="HTML", **kwargs)
+    except TelegramError as e:
+        log.info("Could not tell waiter %s about #%s: %s", p["waiter_id"], p["id"], e)
+
+
+def _credit_match_text(p: dict | None, outcome: str | None, credit: dict, curr: str) -> str:
+    """How a bank SMS relates to the store's receipts, for the owner."""
+    if not p:
+        payer = f" from {H(credit['payer'])}" if credit.get("payer") else ""
+        return f"no receipt yet{payer} — I'll match it when a waiter sends it"
+    who = H(p.get("waiter_name") or f"waiter {p['waiter_id']}")
+    rec = f"receipt #{p['id']} from {who}"
+    if outcome == "ok":
+        if p["status"] == "verified":
+            return f"matched {rec} ✅ Valid, added to your total"
+        return f"matched {rec} — the bank SMS confirms it; tap Verify in the dashboard to count it"
+    if outcome == "mismatch":
+        return (f"{rec} says {config.money(p['amount'], curr)} 🚨 moved to Fraud "
+                f"({H(verify.fraud_reason_of(p))})")
+    if p["status"] == "verified":
+        text = f"{rec} was already counted ✅"
+        if p["amount"] is not None and credit.get("amount") is not None and abs(p["amount"] - credit["amount"]) > 0.009:
+            text += f" — ⚠️ but it says {config.money(p['amount'], curr)}, please check it"
+        return text
+    if p["status"] == "rejected":
+        return (f"{rec} is in your Fraud list ({H(verify.fraud_reason_of(p))}). If this SMS proves it is real, "
+                f"open the dashboard and tap Verify")
+    return f"{rec} is waiting for your check ({H(waiting_reason(p))})"
+
+
+async def receive_credit(tgbot, biz: dict, r: banks.Receipt, source: str = "telegram", raw: str | None = None,
+                         sender: str | None = None) -> dict:
+    """Saves the owner's bank 'money received' SMS (forwarded in Telegram or sent by the phone to /sms/<token>)
+    and lets it confirm the waiter's receipt with the same reference. The waiter and owner get the outcome.
+
+    Returns {'stored': bool, 'reason': ..., 'payment_id': ..., 'outcome': ..., 'text': owner-facing HTML}."""
+    curr = biz.get("currency") or config.CURRENCY
+    if not r.ref:
+        return {"stored": False, "reason": "no_ref",
+                "text": f"🏦 This looks like a bank SMS for money received ({config.money(r.amount, curr)}), but I "
+                        f"couldn't read its reference number, so it wasn't saved."}
+    accounts, _ = verify.business_accounts(biz["id"])
+    if banks.account_matches(r.receiver_account, accounts) is False:
+        return {"stored": False, "reason": "wrong_account",
+                "text": f"⚠️ <b>Bank SMS not saved:</b> it is for account <code>{H(r.receiver_account)}</code>, "
+                        f"which is not one of your saved accounts (<code>{H(', '.join(accounts))}</code>). "
+                        f"If that account is yours, add it with /setcbe or /settelebirr and send the SMS again."}
+    credit, new = db.add_bank_credit(
+        biz["id"], r.ref, r.amount, bank=r.bank, payer=r.payer, received_at=r.time.isoformat() if r.time else None,
+        source=source, raw_text=raw, receiver_account=r.receiver_account, sender=sender)
+    label = f"{config.money(credit['amount'], curr)} · <code>{H(credit['ref'])}</code>"
+    if not new:
+        p = db.get_payment(credit["payment_id"]) if credit.get("payment_id") else None
+        tail = (f"it confirmed receipt #{p['id']} from {H(p.get('waiter_name') or str(p['waiter_id']))}" if p
+                else "no receipt has used it yet")
+        return {"stored": False, "reason": "repeat", "payment_id": p["id"] if p else None,
+                "text": f"ℹ️ This bank SMS was already saved ({label}) — {tail}."}
+
+    p, outcome = verify.match_credit(credit)
+    if p and outcome in ("ok", "mismatch"):
+        try:
+            await report_outcome(tgbot, p["id"])
+            await tell_waiter_sms_outcome(tgbot, p)
+        except Exception:  # noqa: BLE001 - the SMS is saved and matched; a failed message mustn't undo that
+            log.exception("Could not report the bank SMS result of #%s", p["id"])
+    return {"stored": True, "reason": None, "credit_id": credit["id"], "payment_id": p["id"] if p else None,
+            "outcome": outcome, "text": f"🏦 Bank SMS saved: {label} — {_credit_match_text(p, outcome, credit, curr)}"}
+
+
+@owner_only
+async def cmd_smslink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """The store's secret webhook link for an SMS-forwarding app; '/smslink new' replaces it."""
+    biz = db.get_owner_business(update.effective_user.id)
+    fresh = bool(ctx.args) and ctx.args[0].lower() in ("new", "reset", "change")
+    token = db.regenerate_sms_token(biz["id"]) if fresh else db.get_sms_token(biz["id"])
+    if not config.WEBAPP_URL:
+        await update.effective_message.reply_html(
+            "⚠️ The bot's web address (WEBAPP_URL) isn't set, so there is no link yet.\n"
+            "Meanwhile, just forward your bank's 'money received' SMS to me here.")
+        return
+    url = f"{config.WEBAPP_URL}/sms/{token}"
+    text = ("🔁 <b>New link made — the old one no longer works.</b> Put the new one in the app.\n\n" if fresh else "")
+    text += (
+        f"📲 <b>Automatic bank SMS for {H(biz['name'])}</b>\n\n"
+        "Your phone sends each 'money received' SMS from your bank to me, and the waiter's receipt with the "
+        "same reference becomes ✅ Valid at once — also for telebirr and M-Pesa.\n\n"
+        f"<b>Your link</b> (keep it secret):\n<code>{H(url)}</code>\n\n"
+        "<b>Setup on the Android phone that gets the bank SMS</b>\n"
+        "1. Install <b>SMS to URL Forwarder</b> from F-Droid.\n"
+        "2. Add a rule. <b>Sender</b> = the bank's sender name exactly as shown in your SMS app "
+        "(e.g. <code>127</code> for telebirr, <code>CBE</code>), or <code>*</code> for all SMS.\n"
+        "3. <b>URL</b> = the link above. Keep the default body.\n"
+        "4. Tap <b>Save</b>, then press <b>Test</b>.\n\n"
+        "Only 'money received' SMS are used; other messages are ignored and not kept. "
+        "You can also simply forward a bank SMS to me here.\n\n"
+        "⚠️ Anyone with this link could send fake SMS — don't share it. "
+        "<code>/smslink new</code> makes a new link (the old one stops working).")
+    await update.effective_message.reply_html(text)
+
+
+@owner_only
+async def cmd_credits(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Money the bank SMS says arrived today (or another day) with no waiter receipt for it."""
+    biz = db.get_owner_business(update.effective_user.id)
+    ptype, day = parse_period_arg(ctx.args)
+    if ptype != "day":
+        await update.effective_message.reply_html("Usage: <code>/credits [today | yesterday | YYYY-MM-DD]</code>")
+        return
+    curr = biz.get("currency") or config.CURRENCY
+    rows = db.unmatched_credits(biz["id"], day)
+    if not rows:
+        await update.effective_message.reply_html(
+            f"✅ No money received on {day} without a receipt (from the bank SMS I got).\n"
+            "<i>Forward your bank's SMS here or set up /smslink so I see every payment.</i>")
+        return
+    lines = [f"💸 <b>Money received without a receipt — {H(biz['name'])} ({day})</b>"]
+    for c in rows:
+        when = config.local_time(c["received_at"] or c["created_at"])
+        line = f"• {when} <b>{config.money(c['amount'], curr)}</b> · <code>{H(c['ref'])}</code>"
+        if c.get("bank"):
+            line += f" · {H(c['bank'])}"
+        if c.get("payer"):
+            line += f" · {H(c['payer'])}"
+        lines.append(line)
+    total = round(sum(c["amount"] or 0 for c in rows), 2)
+    lines.append(f"\nTotal: <b>{config.money(total, curr)}</b> ({len(rows)})")
+    lines.append("<i>The bank got this money but no waiter sent a receipt for it.</i>")
+    await update.effective_message.reply_html("\n".join(lines))
+
+
 # ------------------------------------------------------------------ scheduled + setup
 async def daily_report(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Sends nightly summary to owners of each active business."""
@@ -1081,7 +1301,80 @@ async def daily_report(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         s = db.summary(business_id=biz["id"], period_type="day", period_value=config.business_day())
         if s["count"] > 0:
             text = f"🌙 <b>End of Day Report — {H(biz['name'])}</b>\n\n" + reports.format_summary(s)
+            warn = settings_warning_html(biz, short=True)
+            if warn:
+                text += "\n\n" + warn
             await notify_business_owners(ctx.bot, biz["id"], text, dashboard_markup())
+
+
+# ------------------------------------------------------------------ automatic re-checks of WAITING payments
+def recheck_candidates(now: datetime | None = None) -> list[dict]:
+    """WAITING payments worth asking the bank about again: sent in the last RECHECK_HOURS, the last answer
+    was 'no answer' (error) or 'can't check' while a code or receipt link exists, not asked in the last
+    RECHECK_MIN_AGE_MINUTES, not a copy of another payment. Longest-unchecked first, at most RECHECK_LIMIT."""
+    now = now or config.now_utc()
+    since = (now - timedelta(hours=config.RECHECK_HOURS)).isoformat()
+    asked_before = (now - timedelta(minutes=config.RECHECK_MIN_AGE_MINUTES)).isoformat()
+    return db._query(
+        "SELECT id FROM payments WHERE status='pending' AND deleted_at IS NULL AND duplicate_of IS NULL "
+        "AND created_at >= ? AND COALESCE(checked_at, created_at) <= ? "
+        "AND (bank_check='error' OR (bank_check='unsupported' AND (COALESCE(tx_ref, '') != '' "
+        "     OR COALESCE(receipt_url, '') != ''))) "
+        "ORDER BY COALESCE(checked_at, created_at), id LIMIT ?",
+        (since, asked_before, config.RECHECK_LIMIT))
+
+
+async def tell_waiter_outcome(bot, p: dict) -> None:
+    """A waiting payment was sorted later: update the waiter's receipt message and tell them."""
+    if p.get("chat_id") and p.get("reply_msg_id"):
+        try:
+            await bot.edit_message_text(entry_text(p, [], False), chat_id=p["chat_id"],
+                                        message_id=p["reply_msg_id"], parse_mode="HTML")
+        except TelegramError as e:
+            log.debug("Could not update message for #%s: %s", p["id"], e)
+    text = f"🔄 <b>#{p['id']} checked again with the bank</b>"
+    if p.get("tx_ref"):
+        text += f" (<code>{H(p['tx_ref'])}</code>)"
+    text += "\n" + outcome_line(p)
+    kwargs = {}
+    if p.get("chat_id") and p.get("reply_msg_id"):
+        kwargs["reply_parameters"] = ReplyParameters(message_id=p["reply_msg_id"], allow_sending_without_reply=True)
+    try:
+        await bot.send_message(p.get("chat_id") or p["waiter_id"], text, parse_mode="HTML", **kwargs)
+    except TelegramError as e:
+        log.info("Could not tell waiter %s about #%s: %s", p["waiter_id"], p["id"], e)
+
+
+async def recheck_waiting(bot) -> dict:
+    """One round of automatic re-checks (see recheck_candidates). Payments that become VALID or FRAUD are
+    reported to the owner and the waiter like a fresh result; unchanged ones stay quiet.
+    Returns {'checked': n, 'changed': [ids]}."""
+    checked, changed = 0, []
+    for row in recheck_candidates():
+        pid = row["id"]
+        p = db.get_payment(pid)
+        if not p or p["status"] != "pending" or p.get("deleted_at"):
+            continue  # sorted meanwhile (e.g. by the owner)
+        try:
+            await verify.check_payment(pid)
+        except Exception:  # noqa: BLE001 - one bad payment must not stop the round
+            log.exception("Re-check crashed for #%s", pid)
+            db.update_payment(pid, checked_at=config.now_utc().isoformat())  # try the others first next time
+            continue
+        checked += 1
+        p = db.get_payment(pid)
+        if p["status"] == "pending":
+            continue
+        changed.append(pid)
+        log.info("Re-check: #%s is now %s", pid, p["status"])
+        try:
+            await report_outcome(bot, pid)
+            await tell_waiter_outcome(bot, p)
+        except Exception:  # noqa: BLE001
+            log.exception("Could not report the re-check result of #%s", pid)
+    if checked:
+        log.info("Re-checked %d waiting payment(s); %d sorted.", checked, len(changed))
+    return {"checked": checked, "changed": changed}
 
 
 WAITER_COMMANDS = [
@@ -1096,6 +1389,8 @@ OWNER_COMMANDS = [
     BotCommand("setcbe", "Set CBE account"),
     BotCommand("settelebirr", "Set telebirr account"),
     BotCommand("setnames", "Set account holder name"),
+    BotCommand("smslink", "Bank SMS auto-forward link"),
+    BotCommand("credits", "Money received without a receipt"),
     BotCommand("summary", "Sales summary"),
     BotCommand("pdf", "PDF report"),
     BotCommand("export", "CSV spreadsheet"),
@@ -1216,6 +1511,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("setcbe", cmd_setcbe, private))
     app.add_handler(CommandHandler("settelebirr", cmd_settelebirr, private))
     app.add_handler(CommandHandler("setnames", cmd_setnames, private))
+    app.add_handler(CommandHandler("smslink", cmd_smslink, private))
+    app.add_handler(CommandHandler("credits", cmd_credits, private))
     # Admin
     app.add_handler(CommandHandler("addowner", cmd_addowner, private))
     app.add_handler(CommandHandler("owners", cmd_owners, private))

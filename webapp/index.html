@@ -98,6 +98,12 @@
          font-size: 13.5px; margin-bottom: 16px; }
   .tip .ic { font-size: 18px; line-height: 1.2; }
   .tip.ok { background: var(--ok-soft); }
+  .tip.warn { background: var(--warn-soft); }
+  .tip.warn ul { margin: 4px 0 0; padding-left: 18px; }
+  .tip.warn li { margin-top: 3px; }
+  .field input.invalid { border-color: var(--bad); background: var(--bad-soft); }
+  .field .err { font-size: 12.5px; color: var(--bad); font-weight: 650; margin-top: 5px; }
+  .field .warn-note { font-size: 12.5px; margin-top: 5px; color: color-mix(in srgb, var(--warn) 75%, var(--text)); }
 
   /* ---------- period controls ---------- */
   .segmented { display: flex; background: var(--bg); border-radius: 12px; padding: 4px; gap: 4px; box-shadow: var(--shadow); }
@@ -414,21 +420,33 @@
     <section id="viewAccounts" class="view hidden">
       <div class="card">
         <div class="card-title"><h2>Payment accounts</h2></div>
+        <div id="accProblems" class="tip warn hidden"></div>
         <div class="tip"><span class="ic">🔒</span><div>Every receipt is checked against these. A payment sent to any other account is flagged for you.</div></div>
-        <form id="formAccounts">
+        <form id="formAccounts" novalidate>
           <div class="field">
             <label for="inpCbe">CBE account <span class="acc-status" id="stCbe"></span></label>
-            <input id="inpCbe" inputmode="numeric" placeholder="13 digits, e.g. 1000123456076">
-            <div class="help">Used to confirm CBE payments directly with the bank.</div>
+            <input id="inpCbe" inputmode="numeric" autocomplete="off" placeholder="13 digits, e.g. 1000123456789">
+            <div class="err hidden" id="errCbe"></div>
+            <div class="help">Exactly 13 digits, starting with 1. Lets the bot confirm CBE payments directly with the bank.</div>
           </div>
           <div class="field">
             <label for="inpTelebirr">telebirr number <span class="acc-status" id="stTb"></span></label>
-            <input id="inpTelebirr" inputmode="numeric" placeholder="Phone or merchant till, e.g. 0911223344">
+            <input id="inpTelebirr" inputmode="tel" autocomplete="off" placeholder="e.g. 0911223344">
+            <div class="err hidden" id="errTelebirr"></div>
+            <div class="help">The phone number customers send telebirr money to: 09…, 07… or +251…</div>
+          </div>
+          <div class="field">
+            <label for="inpOther">Other bank accounts <span class="opt">(optional)</span> <span class="acc-status" id="stOther"></span></label>
+            <input id="inpOther" inputmode="numeric" autocomplete="off" placeholder="e.g. 01320123456700, 54123456">
+            <div class="err hidden" id="errOther"></div>
+            <div class="help">Abyssinia, Dashen, Awash or any other bank you get paid into. 6–20 digits each; separate several with commas.</div>
           </div>
           <div class="field">
             <label for="inpNames">Account holder name <span class="acc-status" id="stNames"></span></label>
-            <input id="inpNames" placeholder="e.g. Abebe Kebede, Abebe Cafe PLC">
-            <div class="help">Exactly as it appears on receipts. Separate several names with commas.</div>
+            <input id="inpNames" autocomplete="off" placeholder="e.g. Abebe Kebede">
+            <div class="err hidden" id="errNames"></div>
+            <div class="warn-note hidden" id="warnNames"></div>
+            <div class="help">Exactly as printed on receipts (e.g. Abebe Kebede) — the person or company that owns the account, not the store's name. Separate several names with commas.</div>
           </div>
           <button type="submit" class="btn block">Save</button>
         </form>
@@ -493,9 +511,11 @@ async function api(path, method = "GET", body) {
   });
   if (!r.ok) {
     const t = await r.text();
-    let m = t;
-    try { m = JSON.parse(t).error || t; } catch (e) {}
-    throw new Error(m || ("Something went wrong (" + r.status + ")"));
+    let m = t, field = null;
+    try { const j = JSON.parse(t); m = j.error || t; field = j.field || null; } catch (e) {}
+    const err = new Error(m || ("Something went wrong (" + r.status + ")"));
+    err.field = field;   // which form field is wrong (Accounts form)
+    throw err;
   }
   return r.json();
 }
@@ -719,7 +739,10 @@ function render() {
   const toReview = payments.filter(filterFn("waiting")).length;
   if (!waiter && toReview) att.push(["", "⏳", `${plural(toReview, "payment")} waiting for you`, "Tap to mark each one valid or fraud", "waiting"]);
   if (s.missing_amount || s.missing_ref) att.push(["", "❓", "Some payments are missing info", `${s.missing_amount} without amount · ${s.missing_ref} without code`, "missing"]);
-  $("#attention").innerHTML = att.map(([cls, ic, t, sub, f]) =>
+  const accProblems = state.role === "owner" ? ((state.data.accounts_split || {}).problems || []) : [];
+  $("#attention").innerHTML = (accProblems.length ?
+    `<button class="alert" data-goto="viewAccounts"><span class="ic">🏦</span><div><b>Check your payment account settings</b><span>${esc(accProblems[0])}</span></div><span class="go">›</span></button>` : "") +
+    att.map(([cls, ic, t, sub, f]) =>
     `<button class="alert ${cls}" data-jump="${f}"><span class="ic">${ic}</span><div><b>${t}</b><span>${sub}</span></div><span class="go">›</span></button>`).join("");
 
   // Bank statement match
@@ -860,14 +883,47 @@ function txCard(p) {
 }
 
 // ------------------------------------------------------------------ owner: accounts & waiters
+const ACC_FIELDS = {cbe: ["#inpCbe", "#errCbe"], telebirr: ["#inpTelebirr", "#errTelebirr"],
+                    other: ["#inpOther", "#errOther"], names: ["#inpNames", "#errNames"]};
+function showAccError(field, text) {
+  for (const [f, [inp, err]] of Object.entries(ACC_FIELDS)) {
+    const on = f === field && !!text;
+    $(inp).classList.toggle("invalid", on);
+    $(err).textContent = on ? "⚠️ " + text : "";
+    $(err).classList.toggle("hidden", !on);
+  }
+}
+function showNameWarnings(list) {
+  const el = $("#warnNames");
+  el.innerHTML = (list || []).map((w) => `⚠️ ${esc(w)}`).join("<br>");
+  el.classList.toggle("hidden", !(list || []).length);
+}
 function fillAccounts() {
   if (!state.data) return;
   const split = state.data.accounts_split || {}, b = state.data.business;
-  $("#inpCbe").value = split.cbe || "";
+  // A mistyped CBE number that was saved earlier is shown, so the owner can see and fix it.
+  $("#inpCbe").value = split.cbe || split.bad_cbe || "";
   $("#inpTelebirr").value = split.telebirr || "";
+  $("#inpOther").value = (split.other || []).join(", ");
   $("#inpNames").value = b.names || "";
-  const mark = (el, ok) => { el.textContent = ok ? "✓ Set" : "Not set"; el.className = "acc-status " + (ok ? "set" : "unset"); };
-  mark($("#stCbe"), !!split.cbe); mark($("#stTb"), !!split.telebirr); mark($("#stNames"), !!b.names);
+  const mark = (el, ok, bad) => {
+    el.textContent = bad ? "⚠️ Check" : ok ? "✓ Set" : "Not set";
+    el.className = "acc-status " + (ok && !bad ? "set" : "unset");
+  };
+  // Doubtful names (store name, one word) are shown under the name field; everything else at the top.
+  const isNameAdvice = (p) => /store's name|only one word/.test(p);
+  const nameAdvice = (split.problems || []).filter(isNameAdvice);
+  const problems = (split.problems || []).filter((p) => !isNameAdvice(p));
+  mark($("#stCbe"), !!split.cbe, !split.cbe && !!split.bad_cbe);
+  mark($("#stTb"), !!split.telebirr); mark($("#stOther"), !!(split.other || []).length);
+  mark($("#stNames"), !!b.names, nameAdvice.length > 0);
+  $("#stOther").classList.toggle("hidden", !(split.other || []).length);
+  const box = $("#accProblems");
+  box.innerHTML = problems.length ? `<span class="ic">⚠️</span><div><b>Please fix your settings</b><ul>${
+    problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : "";
+  box.classList.toggle("hidden", !problems.length);
+  showAccError(null);
+  showNameWarnings(nameAdvice);
 }
 
 async function loadWaiters() {
@@ -962,11 +1018,22 @@ $("#formNewBusiness").addEventListener("submit", async (e) => {
 $("#formAccounts").addEventListener("submit", async (e) => {
   e.preventDefault();
   await busy(e.submitter || $("#formAccounts button"), async () => {
-    await api(`api/business/${state.activeBizId}/settings`, "PUT", {
-      cbe: $("#inpCbe").value.trim(), telebirr: $("#inpTelebirr").value.trim(), names: $("#inpNames").value.trim(),
-    });
-    haptic("success"); toast("Accounts saved");
-    await loadReport(); fillAccounts();
+    showAccError(null);
+    let res;
+    try {
+      res = await api(`api/business/${state.activeBizId}/settings`, "PUT", {
+        cbe: $("#inpCbe").value.trim(), telebirr: $("#inpTelebirr").value.trim(),
+        other: $("#inpOther").value.trim(), names: $("#inpNames").value.trim(),
+      });
+    } catch (err) {
+      if (!err.field || !ACC_FIELDS[err.field]) throw err;   // not about one field: shown as an alert
+      haptic("error"); showAccError(err.field, err.message);
+      $(ACC_FIELDS[err.field][0]).focus();
+      return;
+    }
+    haptic(res.warnings && res.warnings.length ? "warning" : "success");
+    toast(res.warnings && res.warnings.length ? "Saved — please check the name" : "Accounts saved");
+    await loadReport(); fillAccounts();   // also shows any advice about the name under its field
   });
 });
 
