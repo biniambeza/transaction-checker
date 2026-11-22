@@ -722,6 +722,8 @@ def sms_stamp(value: str | None):
 
 
 async def sms_webhook(request: web.Request) -> web.Response:
+    if not config.SMS_CONFIRM:
+        raise web.HTTPNotFound(text="Bank SMS confirmation is turned off")
     biz = db.business_by_sms_token(request.match_info.get("token"))
     if not biz:
         raise web.HTTPNotFound(text="Unknown link")

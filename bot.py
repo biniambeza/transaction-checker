@@ -28,7 +28,7 @@ H = html.escape
 WAITER_HELP = (
     "🛒 <b>Waiter guide</b>\n\n"
     "📸 Send a photo of the customer's payment screen where the <b>QR code is visible</b> "
-    "(CBE, telebirr, any bank), or forward the bank's SMS / receipt link here.\n"
+    "(CBE, telebirr, any bank). If there's no QR code, you can also paste the receipt link here.\n"
     "You can also type the code and amount, e.g. <code>FT263113HT19 450</code>.\n\n"
     "The bot checks the receipt with the bank and sends it to your business owner.\n\n"
     "• /today – your entries today\n"
@@ -49,12 +49,12 @@ OWNER_HELP = (
     "• <code>/settelebirr 0911223344</code>\n"
     "• <code>/setnames Abebe Kebede</code> – account holder name exactly as printed on receipts\n"
     "• Abyssinia, Dashen, Awash and other banks: dashboard → Accounts → Other bank accounts\n\n"
-    "<b>Bank SMS confirmation</b> – works even when the bank can't be checked online (telebirr, M-Pesa…)\n"
-    "• Forward your bank's 'money received' SMS here: the waiter's receipt with the same reference "
-    "becomes Valid (a different amount is marked as fraud)\n"
-    "• /smslink – let your phone send those SMS automatically\n"
-    "• /credits – money received today without a receipt\n\n"
-    "<b>Reports</b>\n"
+    + ("<b>Bank SMS confirmation</b> – works even when the bank can't be checked online (telebirr, M-Pesa…)\n"
+       "• Forward your bank's 'money received' SMS here: the waiter's receipt with the same reference "
+       "becomes Valid (a different amount is marked as fraud)\n"
+       "• /smslink – let your phone send those SMS automatically\n"
+       "• /credits – money received today without a receipt\n\n" if config.SMS_CONFIRM else "")
+    + "<b>Reports</b>\n"
     "• /summary · /pdf · /export · /mybusiness\n"
     "• /report – open the dashboard"
 )
@@ -240,7 +240,7 @@ def waiting_reason(p: dict) -> str:
     """Why a payment is in the WAITING list (not counted yet), in plain words."""
     if needs_receipt_link(p):
         return (f"{p['bank']} payments can only be checked with the receipt link — "
-                f"forward the bank's SMS or receipt link, or send a photo where the QR code is visible")
+                f"send a screenshot where the QR code is visible, or paste the receipt link")
     if not p.get("tx_ref") and not p.get("receipt_url"):
         return "the transaction code could not be read"
     old = next((f for f in _flags(p) if f.lower().startswith("old receipt")), None)
@@ -612,7 +612,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     # 0) The store OWNER forwards / pastes their bank's "money received" SMS -> it confirms receipts.
     #    Only an owner's SMS counts (a waiter could type a fake one): a waiter's text keeps the normal flow.
-    owned = db.get_owner_business(u.id)
+    owned = db.get_owner_business(u.id) if config.SMS_CONFIRM else None
     if owned:
         credit_sms = banks.parse_credit_sms(text)
         if credit_sms:
@@ -1389,8 +1389,8 @@ OWNER_COMMANDS = [
     BotCommand("setcbe", "Set CBE account"),
     BotCommand("settelebirr", "Set telebirr account"),
     BotCommand("setnames", "Set account holder name"),
-    BotCommand("smslink", "Bank SMS auto-forward link"),
-    BotCommand("credits", "Money received without a receipt"),
+    *([BotCommand("smslink", "Bank SMS auto-forward link"),
+       BotCommand("credits", "Money received without a receipt")] if config.SMS_CONFIRM else []),
     BotCommand("summary", "Sales summary"),
     BotCommand("pdf", "PDF report"),
     BotCommand("export", "CSV spreadsheet"),
@@ -1511,8 +1511,9 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("setcbe", cmd_setcbe, private))
     app.add_handler(CommandHandler("settelebirr", cmd_settelebirr, private))
     app.add_handler(CommandHandler("setnames", cmd_setnames, private))
-    app.add_handler(CommandHandler("smslink", cmd_smslink, private))
-    app.add_handler(CommandHandler("credits", cmd_credits, private))
+    if config.SMS_CONFIRM:
+        app.add_handler(CommandHandler("smslink", cmd_smslink, private))
+        app.add_handler(CommandHandler("credits", cmd_credits, private))
     # Admin
     app.add_handler(CommandHandler("addowner", cmd_addowner, private))
     app.add_handler(CommandHandler("owners", cmd_owners, private))

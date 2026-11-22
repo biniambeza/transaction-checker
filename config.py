@@ -76,6 +76,9 @@ BANK_TIMEOUT = int(os.getenv("BANK_TIMEOUT", "20"))
 # cheki (https://cheki.et): free receipt checks for banks the bot can't check directly, and a second try
 # when a direct check gets no answer. CHEKI_URL can point to your own copy of cheki.
 CHEKI_ENABLED = os.getenv("CHEKI", "1") == "1"
+# Bank SMS confirmation (owner forwards "money received" SMS / SMS-forwarding app). Off: only the waiter's
+# screenshot is checked. 1 = on.
+SMS_CONFIRM = os.getenv("SMS_CONFIRM", "0") == "1"
 CHEKI_URL = os.getenv("CHEKI_URL", "https://cheki.et").strip()
 CHEKI_TIMEOUT = int(os.getenv("CHEKI_TIMEOUT", "65"))
 MAX_RECEIPT_AGE_HOURS = int(os.getenv("MAX_RECEIPT_AGE_HOURS", "24"))
