@@ -190,7 +190,10 @@ async def check_payment(pid: int) -> banks.BankCheck | None:
     r = receipt_from_payment(p)
     accounts, names = business_accounts(p.get("business_id"))
 
-    result = await banks.check_online(r, p["amount"], accounts=accounts, names=names)
+    # Was the bank named on the receipt (text or official link), or only guessed from the code's shape?
+    named = banks.detect_bank(" ".join(x for x in (p.get("ocr_text"), p.get("raw_text"), p.get("qr_data")) if x))
+    bank_guessed = not (r.url and banks.from_url(r.url)) and named != r.bank
+    result = await banks.check_online(r, p["amount"], accounts=accounts, names=names, bank_guessed=bank_guessed)
     changes = {"bank_check": result.status, "bank_check_msg": result.message,
                "checked_at": config.now_utc().isoformat()}
     found = result.receipt

@@ -71,6 +71,11 @@ CBE_ACCOUNTS = [a for a in MY_ACCOUNTS if len(a) == 13 and a.startswith("1")]  #
 BANK_CHECK = os.getenv("BANK_CHECK", "1") == "1"          # look receipts up on CBE / telebirr websites
 AUTO_VERIFY = os.getenv("AUTO_VERIFY", "1") == "1"        # mark entries verified when the bank confirms them
 BANK_TIMEOUT = int(os.getenv("BANK_TIMEOUT", "20"))
+# cheki (https://cheki.et): free receipt checks for banks the bot can't check directly, and a second try
+# when a direct check gets no answer. CHEKI_URL can point to your own copy of cheki.
+CHEKI_ENABLED = os.getenv("CHEKI", "1") == "1"
+CHEKI_URL = os.getenv("CHEKI_URL", "https://cheki.et").strip()
+CHEKI_TIMEOUT = int(os.getenv("CHEKI_TIMEOUT", "65"))
 MAX_RECEIPT_AGE_HOURS = int(os.getenv("MAX_RECEIPT_AGE_HOURS", "24"))
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))

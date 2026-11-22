@@ -34,7 +34,9 @@ FT_RE = re.compile(r"^(FT[A-Z0-9]{10})(\d{5,8})?$")
 # A code as OCR may print it (pieces split by a space or dash); extract_ref() validates and joins it.
 LOOSE_REF = r"[A-Z0-9|](?:[ \-]?[A-Z0-9|]){5,24}"
 
-HOSTS = {
+HOSTS = {  # most specific first: the first matching entry decides the bank
+    "cbepay1.cbe.com.et": "CBE Birr",
+    "mb.cbe.com.et": "CBE",
     "apps.cbe.com.et": "CBE",
     "mbreciept.cbe.com.et": "CBE",   # new CBE mobile banking receipt QR (spelling is CBE's)
     "mbreceipt.cbe.com.et": "CBE",
@@ -53,15 +55,19 @@ HOSTS = {
     "m-pesabusiness.safaricom.et": "M-Pesa",
     "safaricom.et": "M-Pesa",
     "coopbankoromia.com.et": "Coop",
-    "ebirr.com": "Coop",
+    "ebirr.com": "eBirr",
     "hibretbank.com.et": "Hibret",
     "nibbanksc.com": "Nib",
+    "wegagenbanksc.com.et": "Wegagen",
     "wegagen.com": "Wegagen",
     "berhanbank.com": "Berhan",
+    "siinqeebank.com": "Siinqee",
     "siinqeebank.com.et": "Siinqee",
     "amharabank.com.et": "Amhara",
     "oromiabank.com": "Oromia",
     "bunnabanksc.com": "Bunna",
+    "zamzambank.com.et": "ZamZam",
+    "ahadubank.com": "Ahadu",
 }
 KEYWORDS = [  # most specific first
     ("CBE Birr", r"cbe\s?birr"),
@@ -82,6 +88,8 @@ KEYWORDS = [  # most specific first
     ("Berhan", r"\bberhan bank"),
     ("Enat", r"\benat bank"),
     ("Siinqee", r"\bsiinqee\b"),
+    ("ZamZam", r"\bzam\s?zam\b"),
+    ("eBirr", r"\be-?birr\b"),
     ("Ahadu", r"\bahadu\b"),
     ("Global", r"global bank"),
 ]
@@ -789,11 +797,42 @@ def _compare(bank: str, found: Receipt, claimed: float | None, expected_ref: str
 
 
 async def check_online(r: Receipt, claimed: float | None, accounts: list[str] | None = None,
-                       names: list[str] | None = None) -> BankCheck:
-    """Looks the transaction up on the bank's own site and compares amount, receiver and date."""
-    bank = r.bank or guess_bank_from_ref(r.ref)
+                       names: list[str] | None = None, bank_guessed: bool | None = None) -> BankCheck:
+    """Looks the transaction up with the bank and compares amount, receiver and date.
+
+    First the bot's own direct check (CBE, telebirr, CBE receipt links). When that has no clear answer
+    (bank not supported, site down or blocking this server), cheki is asked — it covers many more
+    payment systems. A clear answer (confirmed / mismatch / not found) from either one is final.
+    """
     if not config.BANK_CHECK:
         return BankCheck("unsupported", "Automatic bank check is turned off")
+    if bank_guessed is None:
+        bank_guessed = not r.bank
+    if not r.bank:
+        r.bank = guess_bank_from_ref(r.ref)
+    direct = await _check_direct(r, claimed, accounts, names)
+    if direct.status in ("ok", "mismatch", "not_found"):
+        return direct
+    import cheki  # local import: cheki imports this module
+    if not cheki.enabled():
+        return direct
+    try:
+        via = await cheki.check(r, claimed, accounts, names, bank_guessed=bank_guessed)
+    except Exception as e:  # noqa: BLE001 - never let the second opinion break the first
+        log.warning("cheki check crashed: %r", e)
+        return direct
+    if via is None:
+        return direct
+    if via.status in ("ok", "mismatch", "not_found"):
+        return via
+    # Neither gave a clear answer: show the direct reason unless the bank simply isn't supported directly.
+    return via if direct.status == "unsupported" else direct
+
+
+async def _check_direct(r: Receipt, claimed: float | None, accounts: list[str] | None = None,
+                        names: list[str] | None = None) -> BankCheck:
+    """The bot's own check on the bank's public receipt pages (CBE, telebirr, CBE receipt links)."""
+    bank = r.bank or guess_bank_from_ref(r.ref)
 
     if is_browser_link(r.url):
         import receipt_browser
